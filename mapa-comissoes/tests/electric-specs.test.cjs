@@ -19,6 +19,7 @@ function candidate(){
   };
 }
 const spring={make:"Dacia",model:"Spring electric 45",trim:"Essential",year:2023,fuel:"electric",power_cv:45,battery_kwh:null};
+const springFreshAt=Date.parse("2026-11-15T12:00:00Z");
 const output=(c=candidate(),items=[{type:"web_search_call",status:"completed",action:{sources}}])=>({
   id:"resp-fixture",status:"completed",output_text:JSON.stringify(c),output:items
 });
@@ -119,10 +120,12 @@ test("real range needs its own source, numeric evidence and conditions",()=>{
   assert.ok(normalizeSpecs({...c,real_range:{...c.real_range,evidence:"Measured range: 200–240 km."}},vehicle,sources).real_range);
 });
 
-test("curated Spring facts resolve the reported 2023 Essential 45 with sourced context",()=>{
+test("curated Spring facts resolve the reported 2023 Essential 45 with sourced context",t=>{
+  t.mock.timers.enable({apis:["Date"],now:springFreshAt});
   for(const subject of [spring,{...spring,model:"Spring",trim:"Electric 45 Essential"},{...spring,model:"Spring",trim:"Essential"},{...spring,power_cv:null}]){
     const result=knownElectricSpecs(subject);
-    assert.equal(result.status,"confirmed");
+    assert.equal(result?.status,"confirmed");
+    assert.equal(result.checked_at,"2026-11-09T00:00:00.000Z");
     assert.equal(result.battery.capacity_kwh,26.8);assert.equal(result.battery.basis,"usable");
     assert.equal(result.wltp.combined_km,230);
     assert.equal(result.real_range.min_km,135);assert.equal(result.real_range.max_km,190);
@@ -133,10 +136,11 @@ test("curated Spring facts resolve the reported 2023 Essential 45 with sourced c
   }
 });
 
-test("real production alias and manufacture year 2022 use the corresponding official brochure",()=>{
+test("real production alias and manufacture year 2022 use the corresponding official brochure",t=>{
+  t.mock.timers.enable({apis:["Date"],now:springFreshAt});
   const subject={...spring,model:"Spring",trim:"electric drive 33 kW Essential",year:"2022",generation:"I",first_registration:"2023-03"};
   const result=knownElectricSpecs(subject);
-  assert.equal(result.status,"confirmed");assert.equal(result.wltp.combined_km,230);
+  assert.equal(result?.status,"confirmed");assert.equal(result.wltp.combined_km,230);
   assert.equal(result.battery.capacity_kwh,26.8);assert.equal(result.battery.basis,"unknown");
   assert.match(result.battery.source_url,/catalogo_spring_2022\.pdf$/);
   assert.equal(result.identity.year,2022);
@@ -144,21 +148,28 @@ test("real production alias and manufacture year 2022 use the corresponding offi
   assert.equal(knownElectricSpecs({...subject,trim:"Comfort Plus"}),null);
 });
 
-test("expired curated verification yields to fresh research instead of resetting its date",t=>{
+test("expired curated verification yields to fresh research instead of resetting its date",async t=>{
   t.mock.timers.enable({apis:["Date"],now:Date.parse("2026-12-10T00:00:00Z")});
   assert.equal(knownElectricSpecs(spring),null);
+  const fetchImpl=t.mock.fn(async()=>ok(output({battery:null,wltp:null,real_range:null,clarification:null},[])));
+  const result=await researchElectricSpecs(spring,{fetchImpl,apiKey:"fixture"});
+  assert.equal(fetchImpl.mock.callCount(),1);
+  assert.equal(result.status,"not_found");
+  assert.equal(result.wltp,null);
 });
 
-test("curated Spring record cannot leak into 65 cv, another generation, or 2026",()=>{
+test("curated Spring record cannot leak into 65 cv, another generation, or 2026",t=>{
+  t.mock.timers.enable({apis:["Date"],now:springFreshAt});
   for(const change of [{power_cv:65},{year:2026},{year:2021},{fuel:"phev"},{trim:"Extreme"},{model:"Spring electric 65"},{model:"Spring Cargo"},{trim:"Essential Long Range"},{battery_kwh:27.4},{drivetrain:"awd"},{generation:"II"},{make:"Renault"}]){
     assert.equal(knownElectricSpecs({...spring,...change}),null,JSON.stringify(change));
   }
 });
 
-test("curated lookup and missing credentials avoid paid network calls",async()=>{
+test("curated lookup and missing credentials avoid paid network calls",async t=>{
+  t.mock.timers.enable({apis:["Date"],now:springFreshAt});
   let calls=0;
   const fetchImpl=async()=>{calls++;throw new Error("should not be called");};
-  assert.equal((await researchElectricSpecs(spring,{fetchImpl,apiKey:"fixture"})).wltp.combined_km,230);
+  assert.equal((await researchElectricSpecs(spring,{fetchImpl,apiKey:"fixture"})).wltp?.combined_km,230);
   assert.equal((await researchElectricSpecs(vehicle,{fetchImpl,apiKey:""})).status,"not_found");
   assert.equal((await researchElectricSpecs({...vehicle,fuel:"diesel"},{fetchImpl,apiKey:"fixture"})).status,"not_found");
   assert.equal(calls,0);

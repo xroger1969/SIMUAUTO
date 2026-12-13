@@ -1,5 +1,6 @@
 const test=require("node:test");
 const assert=require("node:assert/strict");
+const {configuredModel}=require("../lib/model-config");
 const {boundedAdvisoryMemories,relevantAdvisoryMemories}=require("../lib/teaching");
 const {boundedContext,startResponse}=require("../api/comparador-market")._test;
 
@@ -74,7 +75,7 @@ async function providerContext(context,identify,images=[]){
 test("identification receives no learning and the pool stays available for the later market stage",async()=>{
   const context={...boundedContext({dealer_memories:[rule("private pool marker")],previous_subject:subject},null),initial_started_at:new Date(now).toISOString()};
   const first=await providerContext(context,true,["data:image/jpeg;base64,YWJj"]);
-  assert.equal(first.request.model,"gpt-6-astra");
+  assert.equal(first.request.model,configuredModel());
   assert.equal(first.request.reasoning.effort,"medium");
   assert.deepEqual(first.context.dealer_memories,[]);
   assert.equal(Object.hasOwn(first.context,"memory_candidates"),false);
