@@ -23,13 +23,49 @@ function safeText(value,max=100){
  return s&&s.length<=max&&!/[<>\p{Cc}@]|:\/\/|\b(?:\d[ .-]?){9,}\b/u.test(s)?s:null;
 }
 function number(v,min,max,integer=false){return typeof v==='number'&&Number.isFinite(v)&&v>=min&&v<=max&&(!integer||Number.isInteger(v))?v:null;}
+function technicalText(value){
+ const text=safeText(value,80);
+ return text&&!/^(?:\?|[-–—]+|0|n\/?a|unknown|null|undefined|desconhecid[oa]|indispon[ií]vel|por confirmar)$/i.test(text)?text:null;
+}
+function technicalNumber(raw,parsed,min,max,integer=false){
+ const value=typeof raw==='string'&&/^\d+(?:[.,]\d+)?$/.test(raw.trim())?Number(raw.trim().replace(',','.')):raw;
+ // Reject numbers obtained by stripping unexpected text or rounding an integer field.
+ return value===parsed?number(value,min,max,integer):null;
+}
+function registrationMonth(value){
+ if(typeof value!=='string')return null;
+ const monthFirst=/^(0[1-9]|1[0-2])\/(\d{4})$/.exec(value);
+ if(monthFirst&&monthFirst[2]!=='0000')return monthFirst[2]+'-'+monthFirst[1];
+ const match=/^(\d{4})-(0[1-9]|1[0-2])(?:-(0[1-9]|[12]\d|3[01]))?$/.exec(value);
+ if(!match||match[1]==='0000')return null;
+ const day=match[3];
+ if(day&&new Date(value+'T00:00:00Z').getUTCDate()!==Number(day))return null;
+ return value.slice(0,7);
+}
 function projectData(payload,plate){
  const data=payload?.data;
  if(data?.license_plate&&normalizeRegistration(data.license_plate)!==plate)throw fail(502,'Resposta incompatível.');
  const p=parseSpottdData(payload,plate);
  const make=safeText(p.make,60),model=safeText(p.model);
  if(!make||!model)throw fail(502,'Resposta incompleta.');
- return {data:{license_plate:displayRegistration(plate),make,model,commercial_model:safeText(p.commercial_model),version:safeText(p.trim),year_built:number(p.year,1950,new Date().getFullYear()+1,true),fuel:safeText(p.fuel,80),engine_power:number(p.power_kw,0.01,2000),engine_displacement:number(p.engine_cc,1,20000,true),origin:p.origin==='national'?'national':p.origin==='imported'?'imported':null}};
+ return {data:{
+  license_plate:displayRegistration(plate),
+  make,
+  model,
+  commercial_model:safeText(p.commercial_model),
+  version:safeText(p.trim),
+  year_built:number(p.year,1950,new Date().getFullYear()+1,true),
+  registration_date:registrationMonth(p.registration_date_pt),
+  fuel:safeText(p.fuel,80),
+  engine_power:number(p.power_kw,0.01,2000),
+  engine_displacement:number(p.engine_cc,1,20000,true),
+  origin:p.origin==='national'?'national':p.origin==='imported'?'imported':null,
+  colour:technicalText(p.color),
+  seats:technicalNumber(data.seats,p.seats,1,29,true),
+  body_type:technicalText(p.body_type),
+  weight:technicalNumber(data.weight,p.weight_kg,1,100000,true),
+  co2:technicalNumber(data.co2,p.co2_g_km,0,2000)
+ }};
 }
 async function bodyOf(req){
  if(!/^application\/json(?:\s*;|$)/i.test(req.headers?.['content-type']||''))throw fail(415,'Pedido inválido.');
