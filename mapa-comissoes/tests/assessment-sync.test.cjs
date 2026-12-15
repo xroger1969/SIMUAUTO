@@ -26,7 +26,7 @@ function market(subject,price){
     url:'https://dealer'+i+'.example/car/'+subject.registration,seller_type:'professional',country:'PT',
     seller_name:'Stand '+i,source_domain:'dealer'+i+'.example',listing_id:'listing-'+i,
     price_basis:'gross',availability:'available',observed_at:new Date().toISOString(),
-    evidence:{verified:true,source_url_verified:true,observed_at:new Date().toISOString()}})),risk_flags:[]};
+    evidence:{verified:true,source_url_verified:true,price_verified:true,price_check:"match",observed_at:new Date().toISOString()}})),risk_flags:[]};
 }
 
 async function boot(preferences=null){
@@ -571,4 +571,76 @@ test('different plate candidates are shown explicitly and an ambiguous yes never
   await new Promise(resolve=>setTimeout(resolve,5));
   assert.equal(calls,1);assert.equal(app.h.result,null);
   assert.match(app.q('refineDialogMessages').textContent,/escolhe a identificação correta/);
+});
+
+test('reviewing two separate cash prices recalculates locally, keeps the margin and can be undone',async t=>{
+  const app=await boot();t.after(()=>app.dom.window.close());
+  const {w,q,h}=app;
+  const data=market(ford,23000);
+  data.comparables.forEach((c,i)=>Object.assign(c.evidence,{
+    source:'web_search_source',price_verified:false,price_check:i===2?'conflict':'unavailable'
+  }));
+  w.confirm=()=>true;q('vehicleMargin').value='4100';
+  let calls=0;
+  h.setMarket(async()=>{calls++;return data;});app.submit(ford.registration);await until(()=>!h.busy);
+  const buttons=()=>Array.from(q('priceReviewRows').querySelectorAll('button'));
+  assert.equal(h.result.purchase.eligible,false);
+  assert.equal(q('priceReview').hidden,false);
+  assert.equal(buttons().length,2);
+  assert.equal(q('priceReviewRows').querySelectorAll('a').length,2);
+  assert.equal(q('analyzeBtn').dataset.state,'indicative');
+  buttons()[0].click();await until(()=>!h.busy);
+  assert.equal(h.result.purchase.eligible,false);
+  assert.equal(buttons().length,2);
+  buttons().find(b=>/Confirmar preço/.test(b.textContent)).click();await until(()=>!h.busy);
+  assert.equal(h.result.purchase.eligible,true);
+  assert.equal(h.result.purchase.targetMargin,4100);
+  assert.equal(q('analyzeBtn').dataset.state,'complete');
+  buttons()[0].click();await until(()=>!h.busy);
+  assert.equal(h.result.purchase.eligible,false);
+  assert.equal(q('analyzeBtn').dataset.state,'indicative');
+  assert.equal(calls,1);
+});
+
+test('background keeps a single request, live progress and a working stop control',async t=>{
+  const app=await boot();t.after(()=>app.dom.window.close());
+  const {w,h,q}=app;
+  const requests=[];
+  const data=market(ford,23000);app.pending(data);
+  const waiting={status:'queued',job_id:'job-one',progress:{stage:'market',elapsed_seconds:31,vehicle:ford}};
+  w.fetch=async (url,options)=>{
+    requests.push(options.method==='POST'?(JSON.parse(options.body).action||'new'):'get');
+    const cancel=requests.at(-1)==='cancel';
+    return {ok:true,status:cancel?200:202,json:async()=>cancel?{status:'cancelled',provider_cancelled:true}:waiting};
+  };
+  app.submit(ford.registration);await until(()=>requests.includes('get')&&!q('backgroundBtn').hidden);
+  assert.equal(q('progressTitle').textContent,'A aguardar preços');
+  assert.match(q('progressText').textContent,/Ford/);
+  assert.match(q('workTime').textContent,/0:3/);
+  assert.equal(q('workHint').hidden,false);
+  q('backgroundBtn').click();
+  assert.equal(h.busy,false);assert.equal(q('pendingResearch').classList.contains('hidden'),false);
+  assert.deepEqual(requests,['new','get']);
+  app.submit(ford.registration);await until(()=>requests.length>2);
+  assert.deepEqual(requests,['new','get','get']);
+  q('backgroundBtn').click();q('stopPendingBtn').click();
+  await until(()=>q('pendingResearch').classList.contains('hidden'));
+  assert.deepEqual(requests,['new','get','get','cancel']);
+  assert.equal(q('analyzeBtn').dataset.state,'stopped');
+});
+
+test('market metrics separate identification, searches and unavailable consumption',async t=>{
+  const app=await boot();t.after(()=>app.dom.window.close());
+  const data=market(ford,23800);
+  data.research_usage={elapsed_ms:42100,stages:[
+    {stage:'identify',elapsed_ms:2000,total_tokens:190,web_search_calls:0},
+    {stage:'market',step:0,elapsed_ms:39200,total_tokens:null,web_search_calls:5}
+  ]};
+  await app.analyze(data);
+  const el=app.q('researchStats');
+  assert.equal(el.hidden,false);assert.match(el.textContent,/42 s/);
+  assert.match(el.textContent,/Identificação · 2 s · 190 tokens/);
+  assert.match(el.textContent,/consumo indisponível · 5 consultas web/);
+  await app.analyze(market(ford,23000));
+  assert.equal(el.hidden,true);assert.equal(el.textContent,'');
 });

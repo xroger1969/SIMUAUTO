@@ -1,4 +1,4 @@
-export const ENGINE_VERSION="2026-11-05-identity-confirmation-v1";
+export const ENGINE_VERSION="2026-12-15-decision-v1";
 const identity=globalThis.CommercialIdentity;
 if(!identity)throw new Error("CommercialIdentity must load before the valuation engine");
 export const normalizeVehicleIdentity=identity.normalizeVehicleIdentity;
@@ -82,8 +82,12 @@ export function learningCalibration(rules,vehicle,{excludeAnalysisId=null,now=Da
   const rows=[...latest.values()];
   const retail=rows.filter(r=>["retail_sale","retail_estimate"].includes(r.effect.kind)&&positive(r.effect.baseline_sale)&&r.effect.value/r.effect.baseline_sale>=.65&&r.effect.value/r.effect.baseline_sale<=1.35);
   const median=xs=>{const a=xs.slice().sort((a,b)=>a-b);return a.length?(a[Math.floor((a.length-1)/2)]+a[Math.ceil((a.length-1)/2)])/2:null;};
-  const weight=retail.reduce((s,r)=>s+(r.effect.kind==="retail_sale"?1:.35),0);
-  const deviation=median(retail.map(r=>r.effect.value/r.effect.baseline_sale-1))||0;
+  // An estimate has 35% of the weight of a sale, both for the direction
+  // of the correction and for its strength. Integer weights preserve ties.
+  const deviations=retail.map(r=>({value:r.effect.value/r.effect.baseline_sale-1,
+    weight:r.effect.kind==="retail_sale"?100:35}));
+  const weight=deviations.reduce((sum,row)=>sum+row.weight,0)/100;
+  const deviation=weightedMedian(deviations,{midpointOnTie:true})||0;
   const saleAdjustmentPct=clamp(deviation*(weight/(weight+4)),-.05,.05);
   const margins=rows.filter(r=>r.effect.kind==="margin");
   const trade=rows.filter(r=>["auction_hammer","purchase"].includes(r.effect.kind)&&r.effect.price_basis==="gross"&&r.effect.fees_confirmed===true&&positive(r.effect.baseline_sale)&&r.effect.value/r.effect.baseline_sale>=.3&&r.effect.value/r.effect.baseline_sale<=1);
@@ -123,6 +127,7 @@ export function estimateReconditioning(report={},settings={},subject={},minimum=
   const mode=settings.paint_mode==="trade"?"trade":"web";
   const overrides=settings.overrides||{};
   const byComponent=new Map(),notes=[];
+  let criticalPending=false;
   const componentKey=v=>norm(v).replace(/[^a-z0-9]+/g,"_").replace(/^_|_$/g,"");
   const electric=fuel(subject.fuel)==="electric";
   const range=(a,b)=>known(a)&&Number.isFinite(Number(a))&&Number(a)>=0&&(!known(b)||(Number.isFinite(Number(b))&&Number(b)>=Number(a)))?[Number(a),known(b)?Number(b):Number(a)]:null;
@@ -136,6 +141,9 @@ export function estimateReconditioning(report={},settings={},subject={},minimum=
     if(electric&&f.category==="maintenance"&&/engine_oil|oil_filter|fuel_filter|timing_belt|oleo.{0,8}motor|filtro.{0,8}(oleo|combustivel)|correia.{0,8}distribuicao/.test(componentKey(f.component+" "+f.label))){
       notes.push("Manutenção de motor de combustão excluída: esta viatura é elétrica.");continue;
     }
+    // Pricing a diagnostic visit does not settle the fault. Preserve the alert
+    // even when a higher-priority line replaces this item in the cost summary.
+    if(f.safety_critical===true&&(f.status!=="confirmed"||f.action==="diagnose"||f.action==="inspect"))criticalPending=true;
     const key=componentKey(f.component);
     // Technician-marked zones carry a minimum repair budget, without inventing panel counts.
     const generic=genericKey(key);
@@ -183,7 +191,7 @@ export function estimateReconditioning(report={},settings={},subject={},minimum=
   const appliedEconomic=taxMode==="deductible"?appliedGross/(1+vatRate):appliedGross;
   return {items,estimatedMin,estimatedMax,unpriced,hasUnpriced:unpriced>0,
     assessed:report?.assessed===true,minimumGross:grossFloor,appliedGross,appliedEconomic,
-    hasCriticalUnpriced:items.some(x=>x.safetyCritical&&(x.high===null||x.partial||x.status!=="confirmed")),
+    hasCriticalUnpriced:criticalPending||items.some(x=>x.safetyCritical&&(x.high===null||x.partial||x.status!=="confirmed")),
     paintMin,paintMax,paintMode:mode,notes:[...new Set(notes)]};
 }
 
@@ -194,25 +202,29 @@ function quantile(values,p){
   return lo===hi?a[lo]:a[lo]+(a[hi]-a[lo])*(pos-lo);
 }
 
-function weightedMedian(rows){
+function weightedMedian(rows,{midpointOnTie=false}={}){
   const a=[...rows].sort((x,y)=>x.value-y.value);
   const total=a.reduce((s,x)=>s+x.weight,0);
   let acc=0;
-  for(const x of a){acc+=x.weight;if(acc>=total/2)return x.value}
+  for(const [i,x] of a.entries()){
+    acc+=x.weight;
+    if(midpointOnTie&&acc===total/2&&i+1<a.length)return (x.value+a[i+1].value)/2;
+    if(acc>=total/2)return x.value;
+  }
   return a.at(-1)?.value??NaN;
 }
 
-function recentEvidence(c,config){
-  if(c?.evidence?.verified!==true)return false;
-  if(sellerType(c)!=="professional")return false;
-  if(c.country!=="PT"||c.price_basis!=="gross"||c.availability!=="available")return false;
-  const observed=Date.parse(c?.evidence?.observed_at||c?.observed_at||"");
-  if(!Number.isFinite(observed))return false;
-  return Date.now()-observed<=config.maxEvidenceAgeDays*86400000 && Date.now()-observed>=-3600000;
+function subjectMissing(s){
+  const missing=["make","model","trim","fuel"].filter(k=>!norm(s[k])||/^(unknown|desconhecid[oa]|por confirmar|n\/a|n\/d|[-?]+|nao identificad[oa])$/.test(norm(s[k])));
+  const year=num(s.year,NaN),km=num(s.mileage_km,NaN);
+  if(!Number.isInteger(year)||year<1950||year>new Date().getFullYear()+1)missing.push("year");
+  if(!norm(s.mileage_km)||!Number.isInteger(km)||km<0||km>2000000)missing.push("mileage_km");
+  return missing;
 }
 
-function subjectMissing(s){
-  return ["make","model","trim","year","mileage_km","fuel"].filter(k=>!known(s[k]));
+function documentedSoh(report){
+  const soh=num(report?.battery_soh_pct);
+  return soh>0&&soh<=100?soh:null;
 }
 
 function sourceHost(raw){
@@ -271,10 +283,10 @@ export function commercialDiagnosis(result){
     ?{low:euro(Math.min(...adjusted)*discount),high:euro(Math.max(...adjusted)*discount)}
     :null;
   const electric=fuel(subject.fuel)==="electric";
-  const soh=finite(report.battery_soh_pct)&&Number(report.battery_soh_pct)>0&&Number(report.battery_soh_pct)<=100
-    ?Number(report.battery_soh_pct):null;
+  const soh=documentedSoh(report);
   const missingBatteryHealth=electric&&soh===null;
   const unpriced=prep.hasUnpriced===true;
+  const criticalPending=prep.hasCriticalUnpriced===true;
   const auction=purchase.acquisition?.isAuction===true;
   const costs=result.parameters?.costs||{};
   const auctionFee=finite(costs.auction_fee)?Math.max(0,Number(costs.auction_fee)):0;
@@ -284,7 +296,7 @@ export function commercialDiagnosis(result){
   if(market.broadenedMarket||Number(market.dispersion)>.25)risks.push("Mercado pouco homogéneo: os preços podem variar significativamente.");
   if(missingBatteryHealth)risks.push("Bateria: SOH não documentado. Pedir leitura/relatório antes de comprar.");
   if(unpriced)risks.push("Há intervenções ou danos por orçamentar; o teto de compra pode descer.");
-  if(prep.hasCriticalUnpriced)risks.push("Existe diagnóstico de segurança ou mecânica crítico pendente.");
+  if(criticalPending)risks.push("Existe diagnóstico de segurança ou mecânica crítico pendente.");
   if(purchase.needsLocationConfirmation)risks.push("Confirmar a localização física antes de fechar custos de importação.");
   if(auction)risks.push(auctionFee>0
     ?"Confirmar se a comissão do leilão já está incluída no lance: não duplicar custos nem esquecer IVA."
@@ -295,6 +307,10 @@ export function commercialDiagnosis(result){
     verdict="Simulação financeira — não recomendar compra sem mercado independente";
   }else if(!Number.isFinite(ceiling)||purchase.needsLocationConfirmation){
     verdict="Confirmar custos e identificação antes de licitar";
+  }else if(criticalPending){
+    verdict="Confirmar o diagnóstico crítico e o custo de reparação antes de licitar";
+  }else if(!purchase.eligible||unpriced){
+    verdict="Teto provisório — confirmar a amostra e os custos antes de decidir";
   }else if(!Number.isFinite(current)){
     verdict="Preço máximo calculado — falta confirmar o preço de compra";
   }else if(finite(purchase.provisionalAbsoluteMax)&&current>Number(purchase.provisionalAbsoluteMax)
@@ -302,7 +318,7 @@ export function commercialDiagnosis(result){
     verdict="Não comprar — margem mínima insuficiente";tone="red";
   }else if(current>ceiling){
     verdict="Negociar — preço acima do teto para a margem pretendida";tone="amber";
-  }else if(missingBatteryHealth||unpriced||!purchase.eligible){
+  }else if(missingBatteryHealth){
     verdict="Preço potencialmente interessante — confirmar riscos antes de comprar";tone="neutral";
   }else{
     verdict="Compra dentro do objetivo de margem, sujeita a confirmação final";tone="green";
@@ -322,7 +338,7 @@ export function commercialDiagnosis(result){
     fixedCosts:finite(purchase.fixedCosts)?Number(purchase.fixedCosts):null,
     preparation:finite(prep.appliedGross)?Number(prep.appliedGross):null,
     riskReserve:finite(purchase.riskReserve)?Number(purchase.riskReserve):null,
-    missingBatteryHealth,documentedSoh:soh,unpricedRepairs:unpriced,
+    missingBatteryHealth,documentedSoh:soh,unpricedRepairs:unpriced,criticalPending,
     verdict,tone,risks
   };
 }
@@ -341,7 +357,9 @@ export function evaluatePurchase(input,custom={}){
   const saleLikely=Number.isFinite(saleBaseline)?Math.min(marketValue,Math.round(saleBaseline*(1+learning.saleAdjustmentPct))):NaN;
   const saleFast=Number.isFinite(saleLikely)?Math.round(saleLikely*(1-num(input.fast_sale_discount_pct,config.fastSaleDiscountPct))):NaN;
 
-  const verified=valid.filter(r=>recentEvidence(r.comp,config));
+  // Use the same evidence gate as the price and mileage selector. A stale
+  // client without that gate may display scenarios but never recommend a bid.
+  const verified=valid.filter(r=>identity.recommendationEvidence?.(r.comp,config,s)===true);
   const missing=subjectMissing(s);
   const dispersion=valid.length&&Number.isFinite(marketValue)
     ?Math.max(0,(quantile(valid.map(r=>r.adjustedPrice),.75)-quantile(valid.map(r=>r.adjustedPrice),.25))/(marketValue||1))
@@ -375,25 +393,25 @@ export function evaluatePurchase(input,custom={}){
   const criticalMissing=missing.filter(k=>k==="make"||k==="model");
   const avgSim=valid.length?valid.reduce((t,r)=>t+r.similarity,0)/valid.length:0;
   const completeness=(6-missing.length)/6;
-  const reportedEvidence=valid.filter(r=>r.comp?.evidence?.reported_url===true||r.comp?.evidence?.source_url_verified===true).length;
+  const sourcedEvidence=valid.filter(r=>r.comp?.evidence?.source_url_verified===true).length;
   // Índice heurístico, não probabilidade estatística de acertar no preço.
   // Quantidade, semelhança, verificação, completude e dispersão têm efeitos independentes.
   const rawConfidence=valid.length
     ?10+avgSim*.40+Math.min(verified.length,3)*8
-      +(reportedEvidence/valid.length)*10
+      +(sourcedEvidence/valid.length)*10
       +(1-clamp(dispersion/.45,0,1))*8+completeness*8
       +Math.min(valid.length,4)*2
     :0;
   const comparableCountCap=valid.length===1?52:valid.length===2?68:valid.length===3?80:valid.length<=5?86:92;
   const evidenceCap=marketBasis!=="professional"?(marketBasis==="seller_unconfirmed"?45:42)
     :verified.length===0?47:92;
-  const completenessCap=s.mileage_estimated||!known(s.mileage_km)?45:missing.length?58:95;
+  const completenessCap=s.mileage_estimated||missing.includes("mileage_km")?45:missing.length?58:95;
   const confidencePct=valid.length
     ?Math.round(clamp(Math.min(rawConfidence,comparableCountCap,evidenceCap,completenessCap,identityUserConfirmed?45:95,powerConflicts.length?45:95,searchTier===3?25:(dispersion>.45||broadenedMarket)?35:95),0,95))
     :0;
   const reconditioning=estimateReconditioning(input.condition_report,input.reconditioning_settings,s,input.costs?.reconditioning,input.tax?.mode,num(input.tax?.vat_rate,.23));
   const evidenceEligible=!broadenedMarket&&!powerConflicts.length&&!s.mileage_estimated&&Number.isFinite(marketValue)&&!missing.length
-    &&verified.length>=config.minVerifiedProfessionals&&marketBasis==="professional"
+    &&verified.length===valid.length&&verified.length>=config.minVerifiedProfessionals&&marketBasis==="professional"
     &&dispersion<=.25&&confidencePct>=62;
   // Price dispersion must lower confidence, not hide a calculable scenario.
   // A missing market price, identity conflict or unconfirmed auction location still blocks it.
@@ -401,7 +419,8 @@ export function evaluatePurchase(input,custom={}){
   const quoteSaleGross=priceScenario?Math.round(knownPrice*(1-num(input.negotiation_discount_pct,config.negotiationDiscountPct))):saleLikely;
   const provisionalEligible=!identityBlocked&&!criticalMissing.length
     &&(Number.isFinite(marketValue)&&valid.length>=1||priceScenario);
-  const eligible=!identityBlocked&&!identityUserConfirmed&&evidenceEligible&&!acquisition.needsLocationConfirmation&&!reconditioning.hasUnpriced;
+  const eligible=!identityBlocked&&!identityUserConfirmed&&evidenceEligible&&!acquisition.needsLocationConfirmation
+    &&!reconditioning.hasUnpriced&&!reconditioning.hasCriticalUnpriced;
   if(reconditioning.hasUnpriced)warnings.push("Há "+reconditioning.unpriced+" intervenção(ões) ou zona(s) por confirmar/orçamentar. O teto de compra é provisório e pode descer com os custos em falta.");
   if(reconditioning.hasCriticalUnpriced)warnings.push("Há um problema potencialmente crítico por confirmar. É necessário diagnóstico antes da compra.");
   warnings.push(...reconditioning.notes);
@@ -433,8 +452,14 @@ export function evaluatePurchase(input,custom={}){
   const minimumMargin=Math.max(0,Math.min(targetMargin,num(input.minimum_margin,config.minimumMargin)));
 
   const tradeCeiling=taxMode==="gross"&&Number.isFinite(saleLikely)&&learning.tradeRatio!==null?Math.floor(saleLikely*learning.tradeRatio):Infinity;
-  const computedTargetCeiling=Number.isFinite(saleEconomic)?Math.max(0,Math.min(tradeCeiling,Math.floor((saleEconomic-fixedCosts-riskReserve-targetMargin)*factor))):NaN;
-  const computedWithoutRepairs=Number.isFinite(saleEconomic)?Math.max(0,Math.floor((saleEconomic-fixedCostsWithoutRepairs-riskReserve-targetMargin)*factor)):NaN;
+  // Both quotes use the same trade cap. The absolute limit below answers a
+  // separate question, whether the minimum margin is still possible.
+  const marginCeiling=cost=>Number.isFinite(saleEconomic)?Math.max(0,Math.floor((saleEconomic-cost-riskReserve-targetMargin)*factor)):NaN;
+  const beforeRepairs=marginCeiling(fixedCostsWithoutRepairs);
+  const computedTargetCeiling=Math.min(tradeCeiling,marginCeiling(fixedCosts));
+  const computedWithoutRepairs=Math.min(tradeCeiling,beforeRepairs);
+  const tradeLimited=tradeCeiling<beforeRepairs;
+  if(tradeLimited)warnings.push("O histórico de compras limita o teto. A diferença entre os dois tetos pode ser inferior ao custo de preparação.");
   const computedAbsoluteCeiling=Number.isFinite(saleEconomic)?Math.max(0,Math.floor((saleEconomic-fixedCosts-riskReserve-minimumMargin)*factor)):NaN;
   const maxPurchase=eligible?computedTargetCeiling:NaN;
   const absoluteMax=eligible?computedAbsoluteCeiling:NaN;
@@ -445,7 +470,7 @@ export function evaluatePurchase(input,custom={}){
   // repair quote never hides the pre-repair price, but leaves the second provisional.
   const purchaseWithoutRepairs=eligible||provisionalEligible?computedWithoutRepairs:NaN;
   const purchaseWithRepairs=eligible||provisionalEligible?computedTargetCeiling:NaN;
-  const currentPrice=num(input.current_purchase_price,NaN);
+  const currentPrice=num(input.current_purchase_price)>0?Number(input.current_purchase_price):NaN;
   const expectedMargin=Number.isFinite(currentPrice)&&Number.isFinite(saleEconomic)
     ?Math.round(saleEconomic-currentPrice/factor-fixedCosts-riskReserve)
     :NaN;
@@ -456,8 +481,10 @@ export function evaluatePurchase(input,custom={}){
   let decision=valid.length?"Referência provisória — dados por confirmar":"sem dados";
   if(priceScenario&&provisionalEligible)decision="Simulação pelo preço conhecido — SEM valor de mercado confirmado; não é recomendação de compra";
   else if(acquisition.needsLocationConfirmation)decision="Confirmar localização do leilão — cenário provisório com importação presumida";
+  else if(provisionalEligible&&reconditioning.hasCriticalUnpriced)decision="Teto provisório — confirmar o diagnóstico crítico antes de licitar";
   else if(eligible){
     if(!Number.isFinite(currentPrice))decision="Teto estimado — indica o preço de compra";
+    else if(currentPrice<=absoluteMax&&fuel(s.fuel)==="electric"&&documentedSoh(input.condition_report)===null)decision="Confirmar o SOH da bateria antes de comprar";
     else if(currentPrice<=maxPurchase*.97)decision="compra muito interessante";
     else if(currentPrice<=maxPurchase)decision="boa compra";
     else if(currentPrice<=absoluteMax)decision="comprar só com justificação";
@@ -496,7 +523,7 @@ export function evaluatePurchase(input,custom={}){
       acquisition,
       riskReserve,
       targetMargin,
-      marginMode,automaticTarget,tradeCeiling:Number.isFinite(tradeCeiling)?tradeCeiling:null,
+      marginMode,automaticTarget,tradeCeiling:Number.isFinite(tradeCeiling)?tradeCeiling:null,tradeLimited,
       minimumMargin,
       maxPurchase,
       absoluteMax,

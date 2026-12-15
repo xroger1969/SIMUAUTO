@@ -38,7 +38,7 @@
   <link rel="stylesheet" href="./tax-simulator.css?v=20261023-progressive-v1">
   <link rel="stylesheet" href="./form-layout.css?v=20261109-electric-specs-v1">
   <link rel="stylesheet" href="./teaching-chat.css?v=20261105-identity-dialogue-v1">
-  <link rel="stylesheet" href="./cockpit.css?v=20261109-reevaluate-v1">
+  <link rel="stylesheet" href="./cockpit.css?v=20261215-decision-v1">
 </head>
 <body class="cockpit-theme">
   <div class="auth-gate" id="authGate">
@@ -109,7 +109,7 @@
             </div>
           </details>
           <details class="cockpit-option" id="marginOptions">
-            <summary><svg viewBox="0 0 24 24" aria-hidden="true"><ellipse cx="15" cy="5" rx="6" ry="3"/><path d="M9 5v5m12-5v6c0 2-3 3-6 3M9 9c0 2 3 3 6 3m6-3v8c0 2-3 3-6 3"/><ellipse cx="7" cy="13" rx="5" ry="3"/><path d="M2 13v6c0 2 2 3 5 3s5-1 5-3v-6m-10 3c0 2 2 3 5 3s5-1 5-3"/></svg><span><strong>Margem</strong><small id="marginPreview">Auto (3 500 €)</small></span><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m9 5 7 7-7 7"/></svg></summary>
+            <summary><svg viewBox="0 0 24 24" aria-hidden="true"><ellipse cx="15" cy="5" rx="6" ry="3"/><path d="M9 5v5m12-5v6c0 2-3 3-6 3M9 9c0 2 3 3 6 3m6-3v8c0 2-3 3-6 3"/><ellipse cx="7" cy="13" rx="5" ry="3"/><path d="M2 13v6c0 2 2 3 5 3s5-1 5-3v-6m-10 3c0 2 2 3 5 3s5-1 5-3"/></svg><span><strong>Margem</strong><small id="marginPreview">Auto · mín. 3 500 €</small></span><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m9 5 7 7-7 7"/></svg></summary>
             <div class="mileage-input-group">
               <label for="vehicleMargin">Margem comercial (€) <span>opcional</span></label>
               <input id="vehicleMargin" type="number" inputmode="decimal" min="0" max="100000" step="50" placeholder="Automática · mínimo 3 500 €">
@@ -118,6 +118,19 @@
         </div>
         <div class="search-actions">
           <button class="btn primary" type="submit" id="analyzeBtn" data-state="idle" aria-busy="false" aria-live="polite" aria-atomic="true">Analisar viatura</button>
+          <section class="progress-panel hidden" id="progressPanel">
+            <div class="work-head"><strong id="progressTitle" role="status">A preparar…</strong><span id="workTime" role="timer"></span></div>
+            <small id="progressText"></small>
+            <small id="workHint" hidden></small>
+            <button type="button" class="btn ghost small" id="backgroundBtn" hidden>Continuar em segundo plano</button>
+          </section>
+          <section class="progress-panel hidden" id="pendingResearch" role="status">
+            <strong id="pendingResearchText">Pesquisa guardada.</strong>
+            <div class="resume-actions">
+              <button class="btn ghost small" type="button" id="resumeResearchBtn">Retomar pesquisa</button>
+              <button class="btn ghost small" type="button" id="stopPendingBtn" hidden>Parar pesquisa</button>
+            </div>
+          </section>
           <section class="empty-state hidden" id="emptyState" role="alert" tabindex="-1">
             <button class="btn ghost" type="button" id="dismissNoticeBtn" aria-label="Fechar aviso">Fechar aviso ×</button>
             <h2></h2>
@@ -209,18 +222,6 @@
       </div>
     </details>
 
-        <section aria-live="polite" class="progress-panel hidden" id="progressPanel">
-      <div class="spinner"></div>
-      <div>
-        <strong id="progressTitle">A analisar…</strong>
-        <small id="progressText">A preparar a leitura do anúncio.</small>
-      </div>
-    </section>
-
-    <section class="progress-panel hidden" id="pendingResearch" role="status">
-      <strong id="pendingResearchText">Pesquisa guardada.</strong>
-      <button class="btn ghost small" type="button" id="resumeResearchBtn">Retomar pesquisa</button>
-    </section>
     <section class="progress-panel hidden" id="analysisSaveNotice" role="status">
       <strong>Avaliação calculada · histórico por guardar</strong>
       <button class="btn ghost small" type="button" id="retryAnalysisSaveBtn">Guardar novamente</button>
@@ -305,7 +306,7 @@
 
       <section class="mileage-reference hidden" id="mileageReference" aria-live="polite"></section>
 
-      <div class="decision-card">
+      <div class="decision-card" id="decisionCard">
         <div>
           <span id="purchaseCeilingLabel">Compra com reparações</span>
           <strong id="maxPurchase">—</strong>
@@ -412,9 +413,15 @@
             <button class="btn ghost small" type="button" id="refreshMarketBtn">Atualizar mercado</button>
           </div>
           <div id="marketSummary" class="copy"></div>
+          <details class="evidence-details" id="priceReview" hidden>
+            <summary id="priceReviewTitle">Confirmar preços a pronto</summary>
+            <p class="copy">Abre o anúncio e confirma que o veículo continua disponível e que o valor inclui todas as despesas obrigatórias, sem financiamento.</p>
+            <div id="priceReviewRows"></div>
+          </details>
           <div class="comp-list" id="comparableList"></div>
           <details class="evidence-details">
             <summary id="evidenceSummary">Ver evidência completa</summary>
+            <div class="evidence-section" id="researchStats" hidden></div>
             <div class="evidence-section">
               <h4>Comparáveis usados</h4>
               <div class="comp-list" id="allComparableList"></div>
@@ -450,8 +457,9 @@
       </details>
 
       <details class="assumptions-details" id="learningPanel">
-        <summary>Ensinar com este carro</summary>
-        <p id="learningSummary" class="assumptions-help" role="status"></p>
+        <summary>Ensinar com este carro<span id="learningCaption"></span></summary>
+        <p id="learningSummary" class="assumptions-help" role="status" style="white-space:pre-line;font-size:13px"></p>
+        <p class="assumptions-help">O cálculo usa viaturas semelhantes dos últimos 120 dias. Cada carro conta uma vez por categoria. Os registos desta avaliação só podem influenciar avaliações futuras.</p>
         <form id="learningForm" class="assumptions-form">
           <label>Tipo de registo<select id="learningKind">
             <option value="retail_estimate">Minha estimativa de revenda</option><option value="retail_sale">Venda concluída</option>
@@ -459,10 +467,10 @@
             <option value="purchase">Compra concluída</option><option value="margin">Margem pretendida</option>
           </select></label>
           <label>Valor (€)<input id="learningValue" type="number" min="0.01" max="10000000" step="0.01" required></label>
-          <label class="learning-check"><input id="learningFeesConfirmed" type="checkbox">Preço de compra com IVA incluído confirmado; comissões excluídas</label>
+          <label class="learning-check" id="learningFeesLabel" style="display:none"><input id="learningFeesConfirmed" type="checkbox">Confirmo o preço com IVA incluído e sem comissões</label>
           <button class="btn ghost small" type="submit" id="learningSaveBtn">Guardar aprendizagem</button>
         </form>
-        <p class="assumptions-help" id="learningSaveStatus" role="status">Margem comercial antes de impostos. Licitações ficam como observações; só compras e adjudicações confirmadas calibram a referência profissional.</p>
+        <p class="assumptions-help" id="learningSaveStatus" role="status">Uma estimativa pesa menos do que uma venda concluída.</p>
         <button class="btn ghost small" type="button" id="learningUndoBtn" hidden>Desativar este registo</button>
       </details>
 
@@ -547,11 +555,11 @@
   <div class="toast" id="toast"></div>
 
   <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.117.2"></script>
-  <script src="./commercial-identity.js?v=20261105-reliability-v1"></script>
+  <script src="./commercial-identity.js?v=20261215-decision-v1"></script>
   <script src="./electric-range.js?v=20261109-electric-specs-v1"></script>
-  <script type="module" src="./app-v2.js?v=20261118-registration-origin"></script>
+  <script type="module" src="./app-v2.js?v=20261215-decision-v1"></script>
   <script type="module" src="./tax-simulator-ui.js?v=20261104-costs-range-v1"></script>
-  <script type="module" src="./cockpit.js?v=20261109-reevaluate-v1"></script>
+  <script type="module" src="./cockpit.js?v=20261215-decision-v1"></script>
   <!-- detailed-readout-deploy-retry -->
   <!-- collapsed-readout-deploy-retry -->
   <!-- valuation-share-deploy -->

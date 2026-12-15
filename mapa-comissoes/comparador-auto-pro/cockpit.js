@@ -22,7 +22,7 @@ function syncOptions(){
  const km=byId('vehicleMileage').value.trim();
  const margin=byId('vehicleMargin').value.trim();
  byId('mileagePreview').textContent=km?km+' km':'Opcional';
- byId('marginPreview').textContent=margin?Number(margin).toLocaleString('pt-PT')+' €':'Auto (3 500 €)';
+ byId('marginPreview').textContent=margin?Number(margin).toLocaleString('pt-PT')+' €':'Auto · mín. 3 500 €';
 }
 form.addEventListener('input',syncOptions);
 window.addEventListener('autopro:input-restored',event=>{

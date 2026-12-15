@@ -1,4 +1,4 @@
-import { evaluatePurchase as evaluateBasePurchase, buildFeedbackRecord, feedbackRecordId } from "./valuation.js?v=20261105-identity-confirmation-v1";
+import { evaluatePurchase as evaluateBasePurchase, buildFeedbackRecord, feedbackRecordId } from "./valuation.js?v=20261215-decision-v1";
 import { relevantMemories } from "./memory.js?v=20261023-voice-v1";
 import { parseVehicleInput,manualMissing,formatVehiclePlate,parseOptionalMileage } from "./input.js?v=20261105-input-reliability-v1";
 import { prepareVehicleImage,isVehicleImageFile } from "./image-input.js?v=20261105-image-reliability-v1";
@@ -96,22 +96,88 @@ const electricSpecsAttempts=new Set();
 let learningRulesCache=[];
 let learningOwner=null;
 function evaluatePurchase(input,custom){
-  const perCar=q("vehicleMargin")?.value?.trim()||"";
+  const saved=activeOperation?.dealSnapshot;
+  const perCar=saved?"":q("vehicleMargin")?.value?.trim()||"";
+  const deal=saved?.deal||DEAL;
   return evaluateBasePurchase({...input,analysis_id:currentAnalysisId,
     learning_rules:learningOwner===session?.user?.id?learningRulesCache:[],
-    risk_reserve:DEAL.risk_reserve,
-    target_margin:perCar!==""?Number(perCar):input.target_margin},custom);
+    risk_reserve:deal.risk_reserve,
+    ...(saved?{costs:deal.costs,minimum_margin:deal.minimum_margin,
+      reconditioning_settings:{...deal.reconditioning,overrides:saved.conditionOverrides}}:{}),
+    target_margin:saved?saved.targetMargin:perCar!==""?Number(perCar):input.target_margin},custom);
 }
 let lastLearningRecord=null;
+// A saved revision must explain its own calculation, even after new feedback.
+function learningBreakdown(result){
+  const {market={},purchase={}}=result;
+  const data=market.learning;
+  const mode={manual:"escolhida",automatic:"automática",learned:"aprendida"}[purchase.marginMode];
+  const margin="Margem"+(mode?" "+mode:"")+" de "+fmt(purchase.targetMargin)+" antes de impostos.";
+  if(!data)return {caption:"",lines:[margin,"Esta revisão não inclui o detalhe da aprendizagem."]};
+  const count=(n,one,many)=>n+" "+(n===1?one:many);
+  const remaining=n=>n<3?" · "+(n===2?"falta 1":"faltam "+(3-n))+" para calibrar":"";
+  const {retailSamples=0,confirmedSales=0,marginSamples=0,tradeSamples=0,bidSamples=0}=data;
+  const estimates=Math.max(0,retailSamples-confirmedSales);
+  const hasSale=Number.isFinite(market.saleBaseline)&&Number.isFinite(market.saleLikely);
+  const delta=hasSale?market.saleLikely-market.saleBaseline:0;
+  const change=delta?(delta>0?"+":"−")+fmt(Math.abs(delta)):"";
+  const saleEffect=!hasSale?"Sem revenda de mercado para ajustar.":delta
+    ?"Revenda de "+fmt(market.saleBaseline)+" para "+fmt(market.saleLikely)+" ("+change+")."
+    :"Revenda sem ajuste.";
+  const lines=[
+    margin,
+    count(confirmedSales,"venda concluída","vendas concluídas")+" e "+count(estimates,"estimativa","estimativas")+". "+saleEffect,
+    count(marginSamples,"margem compatível","margens compatíveis")+remaining(marginSamples)+".",
+    count(tradeSamples,"compra ou adjudicação válida","compras ou adjudicações válidas")+remaining(tradeSamples)+"."
+  ];
+  if(purchase.marginMode==="learned"&&Number.isFinite(purchase.automaticTarget))
+    lines.push("A margem automática seria "+fmt(purchase.automaticTarget)+".");
+  if(Number.isFinite(purchase.tradeCeiling))
+    lines.push("Limite pelas compras anteriores de "+fmt(purchase.tradeCeiling)+".");
+  if(bidSamples)lines.push(count(bidSamples,"licitação","licitações")+" apenas para consulta.");
+  const caption=delta?"Revenda "+change:purchase.marginMode==="learned"?"Margem aprendida":
+    Number.isFinite(purchase.tradeCeiling)?"Limite por compras anteriores":"Sem ajuste aprendido";
+  return {caption,lines};
+}
+function feedbackHint(kind){
+  if(kind==="auction_bid")return "A licitação fica apenas para consulta. Regista a adjudicação ou a compra quando estiver confirmada.";
+  if(kind==="purchase"||kind==="auction_hammer")return "Confirma o preço bruto sem comissões para contar para o limite de compra.";
+  if(kind==="margin")return "A margem escolhida tem prioridade sobre a aprendida.";
+  return kind==="retail_sale"?"Indica o valor da venda concluída.":"Uma estimativa pesa menos do que uma venda concluída.";
+}
+function syncLearningForm(){
+  const kind=q("learningKind")?.value;
+  const row=session?.user?.id&&learningOwner===session.user.id&&learningRulesCache.find(r=>r.analysis_id===currentAnalysisId&&r.effect?.mode==="supervised"&&r.effect.kind===kind);
+  if(q("learningValue"))q("learningValue").value=row?String(row.effect.value):"";
+  if(q("learningFeesConfirmed"))q("learningFeesConfirmed").checked=row?.effect?.fees_confirmed===true;
+  if(q("learningFeesLabel"))q("learningFeesLabel").style.display=kind==="purchase"||kind==="auction_hammer"?"":"none";
+  if(q("learningSaveStatus"))q("learningSaveStatus").textContent=feedbackHint(kind);
+  lastLearningRecord=row?{id:row.id,owner:session.user.id,analysisId:currentAnalysisId}:null;
+  if(q("learningUndoBtn"))q("learningUndoBtn").hidden=!row;
+}
 function renderLearning(result){
-  const learning=result.market?.learning||{};
-  const mode={manual:"escolhida",automatic:"automática",learned:"aprendida"}[result.purchase?.marginMode]||"automática";
-  const parts=["Margem "+mode+": "+fmt(result.purchase?.targetMargin)+" · antes de impostos"];
-  if(learning.retailSamples)parts.push(learning.retailSamples+" registo(s) de revenda · ajuste "+Math.round(learning.saleAdjustmentPct*10000)/100+"%");
-  if(learning.tradeSamples)parts.push(learning.tradeSamples+" compra(s)/adjudicação(ões)"+(learning.tradeSamples<3?" · mínimo 3 para calibrar":""));
-  if(learning.bidSamples)parts.push(learning.bidSamples+" licitação(ões) · apenas observação");
-  if(q("learningSummary"))q("learningSummary").textContent=parts.join(". ");
-  if(q("learningUndoBtn"))q("learningUndoBtn").hidden=lastLearningRecord?.analysisId!==currentAnalysisId;
+  const {caption,lines}=learningBreakdown(result);
+  if(q("learningCaption"))q("learningCaption").textContent=caption?" · "+caption:"";
+  if(q("learningSummary"))q("learningSummary").textContent=lines.join("\n");
+  syncLearningForm();
+}
+function feedbackReceipt(row){
+  const {effect,scope}=row;
+  const saved="Registo guardado. ";
+  if(effect.kind==="auction_bid")return saved+feedbackHint(effect.kind);
+  if(scope.mileage_estimated||!Number.isFinite(scope.mileage_km))return saved+"Faltam quilómetros reais para usar este registo.";
+  if(!scope.year||!scope.fuel||scope.fuel==="unknown")return saved+"Falta confirmar o ano ou o combustível para usar este registo.";
+  if(scope.fuel==="electric"&&!(scope.battery_kwh>0))return saved+"Falta a capacidade da bateria para comparar elétricos.";
+  if(effect.kind!=="margin"&&!(effect.baseline_sale>0))return saved+"Sem revenda de referência, fica apenas para consulta.";
+  const ratio=effect.value/effect.baseline_sale;
+  if(effect.kind==="purchase"||effect.kind==="auction_hammer"){
+    if(effect.price_basis!=="gross")return saved+"O limite aprendido só usa avaliações com preço bruto.";
+    if(!effect.fees_confirmed)return saved+feedbackHint(effect.kind);
+    if(ratio<.30||ratio>1)return saved+"O preço está fora do intervalo usado para limitar a compra.";
+  }
+  if((effect.kind==="retail_sale"||effect.kind==="retail_estimate")&&(ratio<.65||ratio>1.35))
+    return saved+"A diferença face à estimativa original supera 35%. Fica apenas para consulta.";
+  return saved+"Pode contar em avaliações futuras de viaturas semelhantes. Esta avaliação mantém os valores originais.";
 }
 async function saveSupervisedFeedback(kind,value,feesConfirmed=false){
   const owner=session?.user?.id,analysisId=currentAnalysisId;
@@ -126,20 +192,14 @@ async function saveSupervisedFeedback(kind,value,feesConfirmed=false){
   lastLearningRecord={id:row.id,owner,analysisId};
   await loadMemories();
   await refreshMemoryCount();
-  if(q("learningUndoBtn"))q("learningUndoBtn").hidden=false;
+  if(session?.user?.id===owner&&currentAnalysisId===analysisId)syncLearningForm();
   return row;
 }
 async function captureEvaluationFeedback(){
   if(q("vehicleMargin")?.value.trim())await saveSupervisedFeedback("margin",Number(q("vehicleMargin").value));
   if(currentResult?.purchase?.acquisition?.isAuction&&Number(currentVehicle?.price)>0)await saveSupervisedFeedback("auction_bid",Number(currentVehicle.price));
 }
-q("learningKind")?.addEventListener("change",()=>{
-  const row=learningRulesCache.find(r=>r.analysis_id===currentAnalysisId&&r.effect?.mode==="supervised"&&r.effect.kind===q("learningKind").value);
-  q("learningValue").value=row?String(row.effect.value):"";
-  q("learningFeesConfirmed").checked=row?.effect?.fees_confirmed===true;
-  lastLearningRecord=row?{id:row.id,owner:session.user.id,analysisId:currentAnalysisId}:null;
-  q("learningUndoBtn").hidden=!row;
-});
+q("learningKind")?.addEventListener("change",syncLearningForm);
 q("learningForm")?.addEventListener("submit",async event=>{
   event.preventDefault();
   if(activeOperation){toast("Aguarda a análise que está em curso.");return;}
@@ -148,10 +208,9 @@ q("learningForm")?.addEventListener("submit",async event=>{
   button.disabled=true;
   try{
     const kind=q("learningKind").value;
-    await saveSupervisedFeedback(kind,Number(q("learningValue").value),q("learningFeesConfirmed").checked);
-    status.textContent="Registo guardado. Será considerado em futuras avaliações de viaturas semelhantes.";
-    q("learningValue").value="";
-    if(kind==="auction_bid")status.textContent="Licitação guardada como observação. Quando terminar, regista a adjudicação ou a compra.";
+    const row=await saveSupervisedFeedback(kind,Number(q("learningValue").value),q("learningFeesConfirmed").checked);
+    if(currentAnalysisId===operation.analysisId&&session?.user?.id===operation.owner&&q("learningKind").value===kind)
+      status.textContent=feedbackReceipt(row);
   }catch(error){status.textContent=error.message;}
   finally{finishOperation(operation);button.disabled=false;}
 });
@@ -161,7 +220,7 @@ q("learningUndoBtn")?.addEventListener("click",async()=>{
   try{
     const {error}=await db.from("cap_memory_rules").update({active:false,updated_at:new Date().toISOString()}).eq("id",lastLearningRecord.id).eq("user_id",session.user.id);
     if(error)throw Error("Não foi possível desativar o registo.");
-    lastLearningRecord=null;await loadMemories();await refreshMemoryCount();q("learningUndoBtn").hidden=true;
+    lastLearningRecord=null;await loadMemories();await refreshMemoryCount();syncLearningForm();
     q("learningSaveStatus").textContent="Registo desativado. Já não será usado nas avaliações seguintes.";
   }catch(error){q("learningSaveStatus").textContent=error.message;}
   finally{finishOperation(operation);}
@@ -230,6 +289,7 @@ function calculationKindLabel(kind){
   return ({
     analysis:"Avaliação",
     resume:"Análise retomada",
+    price_check:"Verificação de preço",
     refinement:"Refinamento",
     electric_specs:"Bateria e autonomia",
     market_refresh:"Mercado atualizado",
@@ -244,7 +304,8 @@ function hasMarketReference(result){
   return Number(result?.market?.comparablesUsed)>0&&result.market.marketValue!=null&&Number.isFinite(Number(result.market.marketValue));
 }
 function assessmentButtonState(result){
-  return hasMarketReference(result)?"complete":"partial";
+  if(!hasMarketReference(result))return "partial";
+  return result.purchase?.eligible===false||result.commercial?.criticalPending||result.commercial?.missingBatteryHealth?"indicative":"complete";
 }
 function assessmentConfidenceLabel(result){
   if(result?.purchase?.priceScenario)return "Nível 4 · cenário sem mercado verificado";
@@ -278,7 +339,14 @@ function historyItem(row){
 async function loadHistory(reset=false){
   if(!session)return;
   const list=q("historyList"),status=q("historyStatus"),more=q("historyLoadMoreBtn");
-  if(reset){historyOffset=0;list.innerHTML="";await loadRecoverableJobs();}
+  if(reset){
+    historyOffset=0;list.innerHTML="";
+    // Load pending work independently so a slow query cannot block saved revisions.
+    const owner=session.user.id;
+    loadRecoverableJobs(loadPendingReevaluations(owner)).catch(()=>{
+      if(session?.user?.id===owner)q("historyPendingList").textContent="Pesquisas pendentes indisponíveis.";
+    });
+  }
   status.textContent=historyOffset?"A carregar mais cálculos…":"A carregar histórico…";
   more.disabled=true;
   const from=historyOffset,to=historyOffset+HISTORY_PAGE_SIZE-1;
@@ -300,17 +368,38 @@ async function loadHistory(reset=false){
   more.classList.toggle("hidden",rows.length<HISTORY_PAGE_SIZE);
   more.disabled=false;
 }
-async function loadRecoverableJobs(){
-  const list=q("historyPendingList");if(!list||!session)return;
-  const {data,error}=await db.from("cap_jobs").select("id,analysis_id,status,context,created_at,cap_analyses!inner(status)")
-    .eq("user_id",session.user.id).in("status",["starting","queued","in_progress","completed"]).neq("cap_analyses.status","done")
+async function loadPendingReevaluations(owner){
+  // A new search can be outstanding even though the previous revision is complete.
+  const {data,error}=await db.from("cap_jobs")
+    .select("id,analysis_id,status,created_at,make:context->previous_subject->>make,model:context->previous_subject->>model,trim:context->previous_subject->>trim,cap_analyses!inner(status)")
+    .eq("user_id",owner).eq("cap_analyses.status","done")
+    .in("context->deal_snapshot->>kind",["reevaluate","market-refresh","refine"])
+    .in("status",["starting","queued","in_progress","completed"])
     .order("created_at",{ascending:false}).limit(40);
+  if(error||!data?.length||session?.user?.id!==owner)return [];
+  const completed=data.filter(job=>job.status==="completed").map(job=>job.id);
+  if(!completed.length)return data;
+  const revisions=await db.from("cap_revisions").select("job_id:snapshot->research->>job_id")
+    .eq("user_id",owner).in("snapshot->research->>job_id",completed);
+  if(revisions.error)return data.filter(job=>job.status!=="completed");
+  const collected=new Set((revisions.data||[]).map(row=>row.job_id));
+  return data.filter(job=>!collected.has(job.id));
+}
+async function loadRecoverableJobs(additional=[]){
+  const list=q("historyPendingList");if(!list||!session)return;
+  const owner=session.user.id;
+  const [{data,error},pending]=await Promise.all([db.from("cap_jobs")
+    .select("id,analysis_id,status,created_at,make:context->previous_subject->>make,model:context->previous_subject->>model,trim:context->previous_subject->>trim,cap_analyses!inner(status)")
+    .eq("user_id",owner).in("status",["starting","queued","in_progress","completed"]).neq("cap_analyses.status","done")
+    .order("created_at",{ascending:false}).limit(40),Promise.resolve(additional).catch(()=>[])]);
+  if(session?.user?.id!==owner)return;
   list.innerHTML="";
-  if(error){list.textContent="Pesquisas pendentes indisponíveis.";return}
-  for(const job of data||[]){
+  if(error&&!pending.length){list.textContent="Pesquisas pendentes indisponíveis.";return}
+  const jobs=new Map([...(data||[]),...pending].map(job=>[job.id,job]));
+  for(const job of [...jobs.values()].sort((a,b)=>Date.parse(b.created_at)-Date.parse(a.created_at))){
     const item=document.createElement("article");item.className="history-item";
     const label=document.createElement("strong");
-    const v=job.context?.previous_subject||{};
+    const v=job.context?.previous_subject||job;
     label.textContent=[v.make,v.model,v.trim].filter(Boolean).join(" ")||"Pesquisa pendente";
     const when=document.createElement("small");when.textContent=job.created_at?historyDate.format(new Date(job.created_at)):"";
     const button=document.createElement("button");button.type="button";button.className="btn ghost small";button.textContent=job.status==="completed"?"Abrir resultado disponível":"Retomar pesquisa";
@@ -441,7 +530,29 @@ function progress(title,text){
   q("progressPanel").classList.remove("hidden");
   q("progressTitle").textContent=title;q("progressText").textContent=text;
 }
-function stopProgress(){q("progressPanel").classList.add("hidden")}
+function stopProgress(){
+  q("progressPanel").classList.add("hidden");
+  if(q("backgroundBtn"))q("backgroundBtn").hidden=true;
+  if(q("workHint"))q("workHint").hidden=true;
+  if(q("workTime"))q("workTime").textContent="";
+}
+function syncLiveStatus(op){
+  if(op!==activeOperation||op.resultReady||!op.cancelable)return;
+  const seconds=Math.max(0,Math.floor((Date.now()-op.startedAt)/1000));
+  const timer=q("workTime"),hint=q("workHint"),background=q("backgroundBtn");
+  if(timer)timer.textContent=Math.floor(seconds/60)+":"+String(seconds%60).padStart(2,"0");
+  if(hint){
+    hint.hidden=seconds<30;
+    hint.textContent=op.jobId?"A pesquisa ainda está em curso. Podes sair e retomar no histórico.":"A aguardar a confirmação do pedido. Não é preciso repetir.";
+  }
+  if(background){
+    background.hidden=!(op.jobId&&op.collecting&&["analysis","resume","reevaluate"].includes(op.kind));
+    if(!background.hidden&&!op.progressFocused){
+      op.progressFocused=true;
+      q("progressPanel")?.scrollIntoView?.({block:"center"});
+    }
+  }
+}
 function sourceName(host){
   if(/auto1\.com$/i.test(host))return "AUTO1";
   if(/standvirtual\.com$/i.test(host))return "Standvirtual";
@@ -1029,11 +1140,17 @@ function purchaseSignal(result){
   if(Number(result?.market?.dispersion)>.45||result?.market?.broadenedMarket===true){
     return {tone:"neutral",label:"Mercado incerto",detail:"Preços muito dispersos ou anúncios pouco semelhantes: apenas cenários indicativos, não uma decisão de compra."};
   }
+  if(result?.reconditioning?.hasCriticalUnpriced||result?.commercial?.criticalPending){
+    return {tone:"neutral",label:"Diagnóstico pendente",detail:"Falta confirmar um problema crítico e o custo de reparação."};
+  }
   if(!Number.isFinite(current)){
     return {tone:"neutral",label:"A aguardar preço",detail:"Indica o preço ou a licitação atual para classificar a compra."};
   }
+  if(purchase.eligible===false){
+    return {tone:"neutral",label:"Confirmar riscos",detail:"Valor provisório. Confirma os dados da viatura, os preços e os custos."};
+  }
   if(current<=target){
-    if(result?.commercial?.missingBatteryHealth===true||result?.commercial?.unpricedRepairs===true||purchase.eligible!==true){
+    if(result?.commercial?.criticalPending||result?.reconditioning?.hasCriticalUnpriced||result?.commercial?.missingBatteryHealth===true||result?.commercial?.unpricedRepairs===true||purchase.eligible!==true){
       return {tone:"neutral",label:"Confirmar riscos",detail:"Preço dentro do teto provisório, mas falta confirmar bateria, danos ou evidência de mercado."};
     }
     return {tone:"green",label:"Avançar",detail:"Preço dentro ou abaixo do teto comercial de compra, sujeito a inspeção final."};
@@ -1071,7 +1188,9 @@ function renderRisks(flags,warnings){
 }
 function comparableElement(c){
   const el=document.createElement("div");el.className="comp";
-  const evidence=c.evidence?.verified===true?" · verificado":" · por confirmar";
+  const evidence=c.evidence?.price_check==="manual"?" · preço confirmado por ti"
+    :c.evidence?.price_verified===true?" · preço confirmado na página"
+    :c.evidence?.verified===true?" · fonte identificada, preço por confirmar":" · por confirmar";
   el.innerHTML="<div><strong>"+esc(c.label||c.trim||"Comparável")+"</strong><small>"+esc((c.year||"")+" · "+(c.mileage_km!=null?Number(c.mileage_km).toLocaleString("pt-PT")+" km":"km por confirmar")+" · "+originLabel(c.origin)+" · "+sellerLabel(c.seller_type)+evidence)+"</small></div><div style='text-align:right'><b>"+esc(fmt(c.price))+"</b><br><em>"+esc((c.similarity??0)+"% semelhante")+"</em></div>";
   const destination=globalThis.CommercialIdentity.listingUrl(c.url);
   if(destination){const a=document.createElement("a");a.href=destination;a.target="_blank";a.rel="noopener noreferrer";a.textContent="Consultar anúncio ↗";el.firstElementChild.appendChild(a)}
@@ -1081,7 +1200,93 @@ function renderComparables(rows){
   const box=q("comparableList");box.innerHTML="";
   (rows||[]).slice(0,6).forEach(c=>box.appendChild(comparableElement(c)));
 }
+function manualPriceRow(c,subject){
+  const ev=c?.evidence||{};
+  if(!ev.verified||!ev.source_url_verified||ev.price_check==="conflict"||ev.price_check==="match")return null;
+  const url=globalThis.CommercialIdentity.listingUrl(c.url);
+  const price=Number(c.price_conditioned?c.cash_price:c.price);
+  if(!url||!Number.isFinite(price)||price<=0)return null;
+  const test=globalThis.CommercialIdentity.normalizeVehicleIdentity({...c,price,evidence:{...ev,price_verified:true,price_check:"manual"}});
+  if(!globalThis.CommercialIdentity.recommendationEvidence(test,{},subject))return null;
+  return {url,price,checked:ev.price_check==="manual"};
+}
+function renderPriceReview(result){
+  const panel=q("priceReview"),rows=q("priceReviewRows");
+  if(!panel||!rows)return;
+  rows.replaceChildren();panel.hidden=true;
+  const context=currentMarketData,analysis=currentAnalysisId;
+  if(currentHistoryRevision||!context?.market?.comparables?.length)return;
+  const candidates=new Set([...(result.comparables||[]).map(r=>r.url),
+    ...(result.excluded||[]).filter(r=>r.comp?.evidence?.price_verified!==true&&r.reason==="preço a pronto por confirmar na fonte").map(r=>r.comp?.url)]);
+  const seen=new Set();
+  for(const comp of context.market.comparables){
+    const row=manualPriceRow(comp,result.subject);
+    if(!row||(!row.checked&&!candidates.has(row.url))||seen.has(row.url))continue;
+    seen.add(row.url);
+    const card=document.createElement("div");card.className="review-row";
+    const link=document.createElement("a");link.href=row.url;link.target="_blank";link.rel="noopener noreferrer";
+    const name=[comp.make,comp.model,comp.trim,comp.year].filter(Boolean).join(" ");
+    link.textContent=name+" · "+fmt(row.price)+" ↗";
+    const detail=document.createElement("small");
+    detail.textContent=Number(comp.mileage_km).toLocaleString("pt-PT")+" km · "+new URL(row.url).hostname;
+    const action=document.createElement("button");action.type="button";
+    action.textContent=row.checked?"Anular a minha confirmação":"Confirmar preço a pronto";
+    action.addEventListener("click",async()=>{
+      if(activeOperation||currentHistoryRevision||analysis!==currentAnalysisId||context!==currentMarketData||result!==currentResult)return;
+      if(!row.checked&&!window.confirm("Confirmaste no anúncio que o "+name+" está disponível por "+fmt(row.price)+" a pronto, com as despesas obrigatórias incluídas?"))return;
+      const operation=beginOperation("condition-costs",analysis);
+      try{
+        const ev=comp.evidence;
+        const evidence=row.checked?{...ev,price_check:ev.check_before_manual||"unchecked",price_verified:false}
+          :{...ev,price_check:"manual",price_verified:true,check_before_manual:ev.price_check||"unchecked",confirmed_by_user_at:new Date().toISOString()};
+        if(row.checked){delete evidence.confirmed_by_user_at;delete evidence.check_before_manual;}
+        const market={...context.market,comparables:context.market.comparables.map(c=>c===comp?{...c,evidence}:c)};
+        const next=evaluateBasePurchase({
+          subject:result.subject,comparables:market.comparables,analysis_id:analysis,source_url:context.marketPayload?.url||context.entry?.sourceUrl,
+          current_purchase_price:result.purchase.currentPrice,source_context:result.parameters.source_context,
+          tax:{mode:result.tax.mode,vat_rate:result.tax.vatRate},costs:result.parameters.costs,
+          target_margin:result.purchase.marginMode==="manual"?result.purchase.targetMargin:null,
+          minimum_margin:DEAL.minimum_margin,risk_reserve:result.purchase.riskReserve,
+          condition_report:result.condition_report,reconditioning_settings:result.parameters.reconditioning_settings,
+          risk_flags:market.risk_flags||[],learning_rules:context.allRules||[]
+        });
+        next.market.comment=result.market.comment;next.market.dealer_memories=result.market.dealer_memories;
+        context.market=market;
+        renderResult(next,context.sourceHost,market.risk_flags||[]);
+        const saved=await persistCompletedAnalysis(analysis,next,market,context.reader,context.entry,context.marketPayload,"price_check");
+        if(activeOperation===operation)toast(saved?"Preço revisto e avaliação guardada.":"Avaliação recalculada. Falta guardar no histórico.");
+      }catch{toast("Não consegui concluir a verificação do preço.");}
+      finally{finishOperation(operation);}
+    });
+    card.append(link,detail,action);rows.appendChild(card);
+  }
+  panel.hidden=!seen.size;
+  if(seen.size)q("priceReviewTitle").textContent="Rever preços a pronto ("+seen.size+")";
+}
+
+function renderResearchStats(market){
+  const area=q("researchStats");
+  if(!area)return;
+  area.textContent="";area.hidden=true;
+  const usage=market?.research_usage;
+  if(!usage||!Array.isArray(usage.stages))return;
+  const add=(tag,text)=>{
+    const line=document.createElement(tag);line.textContent=text;area.appendChild(line);
+  };
+  const time=ms=>Number.isFinite(ms)?Math.round(ms/1000)+" s":"tempo indisponível";
+  add("h4","Pesquisa de mercado · "+time(usage.elapsed_ms));
+  if(market.market_cache?.hit)add("p","Foram reutilizados anúncios de uma pesquisa anterior.");
+  for(const row of usage.stages){
+    const step=row.stage==="identify"?"Identificação":row.step?"Alargamento "+row.step:"Pesquisa inicial";
+    const tokens=Number.isSafeInteger(row.total_tokens)?row.total_tokens.toLocaleString("pt-PT")+" tokens":"consumo indisponível";
+    add("p",[step,time(row.elapsed_ms),tokens,(row.web_search_calls||0)+" consultas web"].join(" · "));
+  }
+  if(!usage.stages.length&&!market.market_cache?.hit)add("p","Sem dados de consumo por etapa.");
+  area.hidden=false;
+}
 function renderEvidence(result){
+  renderResearchStats(currentMarketData?.market);
+  renderPriceReview(result);
   const all=q("allComparableList"),excluded=q("excludedList"),summary=q("evidenceSummary");
   if(!all||!excluded)return;
   all.innerHTML="";excluded.innerHTML="";
@@ -1187,6 +1392,10 @@ function renderResult(result,sourceHost,riskFlags=[]){
   q("purchaseComparisonNote").textContent=Number.isFinite(displayedCeiling)
     ?"Diferença efetiva: "+fmt(Math.max(0,Number(result.purchase.purchaseWithoutRepairs)-Number(result.purchase.purchaseWithRepairs)))+". Preparação considerada: "+fmt(prep.appliedGross)+" com IVA. Margem e restantes custos idênticos."+prepNote+(result.purchase?.priceScenario?" ATENÇÃO: apenas simulação pelo preço conhecido, sem valor de mercado confirmado.":"")
     :"Para obter valores em euros, indica um preço de anúncio/licitação ou fornece pelo menos um anúncio comparável.";
+  if(Number.isFinite(displayedCeiling)){
+    q("purchaseComparisonNote").textContent+=" Margem aplicada de "+fmt(result.purchase.targetMargin)+".";
+    if(result.purchase.tradeLimited)q("purchaseComparisonNote").textContent+=" O histórico de compras também limita o teto.";
+  }
   const currentLabel=q("currentPrice")?.previousElementSibling;
   if(currentLabel)currentLabel.textContent=askingPrice?"Preço pedido":"Preço / licitação atual";
   q("currentPrice").textContent=fmt(result.purchase?.currentPrice);
@@ -1234,7 +1443,12 @@ function renderResult(result,sourceHost,riskFlags=[]){
         :(result.warnings?.find(w=>/Sem comparáveis e sem preço conhecido/i.test(w))||"Não existe preço independente utilizável. Introduz um preço ou atualiza a pesquisa.");
   const marketCache=currentMarketData?.market?.market_cache;
   const snapshotNote=marketSnapshotNote(result,marketCache);
-  if(q("qualityNote"))q("qualityNote").textContent=quality+snapshotNote;
+  if(q("qualityNote")){
+    const why=result.reconditioning?.hasCriticalUnpriced?"Diagnóstico crítico pendente. "
+      :result.reconditioning?.hasUnpriced?"Faltam custos de preparação. "
+      :hasMarketReference(result)&&verified<2?"Menos de dois anúncios profissionais com dados e preço confirmados. ":"";
+    q("qualityNote").textContent=why+quality+snapshotNote;
+  }
   q("marketSummary").textContent=hasMarketReference(result)
     ?"Valor de mercado de referência: "+fmt(result.market.marketValue)+". "+(result.purchase?.eligible
       ?"A evidência mínima para o teto recomendado foi atingida."
@@ -1268,7 +1482,13 @@ function renderResult(result,sourceHost,riskFlags=[]){
   syncDealForm();
   publishAssessment(currentResult);
   const resultState=assessmentButtonState(result);
-  if(activeOperation?.isAssessment){activeOperation.resultReady=true;activeOperation.resultState=resultState;}
+  if(activeOperation?.isAssessment){
+    activeOperation.resultReady=true;activeOperation.resultState=resultState;
+    stopProgress();setAnalysisButtonState(resultState);
+    if(["analysis","resume","reevaluate"].includes(activeOperation.kind)){
+      q("decisionCard")?.scrollIntoView?.({block:"center"});
+    }
+  }
   else if(!activeOperation)setAnalysisButtonState(resultState);
   syncStopControls();
   syncElectricSpecsControls();
@@ -1636,7 +1856,7 @@ async function updateAnalysis(patch,analysisId=currentAnalysisId){
 function setAnalysisButtonState(state){
   const button=q("analyzeBtn");if(!button)return;
   button.dataset.state=state;
-  button.textContent=state==="running"?"A avaliar…":state==="complete"?"Avaliação concluída":state==="partial"?"Pesquisa sem cotação":state==="needs-info"?"Aguarda confirmação abaixo":state==="stopped"?"Avaliação parada":state==="error"?"Tentar avaliar novamente":"Analisar viatura";
+  button.textContent=state==="running"?"A avaliar…":state==="indicative"?"Avaliação provisória":state==="complete"?"Avaliação concluída":state==="partial"?"Pesquisa sem cotação":state==="needs-info"?"Aguarda confirmação abaixo":state==="stopped"?"Avaliação parada":state==="error"?"Tentar avaliar novamente":"Analisar viatura";
   button.setAttribute("aria-busy",String(state==="running"));
   syncReevaluationControl();
 }
@@ -1670,7 +1890,7 @@ function syncStopControls(){
   }
 }
 async function notifyResearchStop(op){
-  if(!op.analysisId&&!op.jobId)return;
+  if(!op.analysisId&&!op.jobId)return false;
   for(let attempt=0;attempt<2;attempt++){
     try{
       const {response,data}=await fetchJson("/api/comparador-market",{
@@ -1678,13 +1898,13 @@ async function notifyResearchStop(op){
         body:JSON.stringify({action:"cancel",job_id:op.jobId||null,analysis_id:op.analysisId,request_key:op.requestKey})
       },15000);
       if(!response.ok||data.provider_cancelled===false)throw Error("cancel_unconfirmed");
-      return;
+      return data.status||"cancelled";
     }catch(error){
       if(attempt===0){await wait(300);continue;}
       // Never let an old cancellation warning overwrite a newer assessment.
       if(operationSequence===op.id&&session?.user?.id===op.owner){
         const status=q("stopAssessmentStatus");
-        if(status){status.hidden=false;status.textContent="Avaliação parada neste ecrã. Não foi possível confirmar a interrupção no servidor; o pedido já enviado poderá terminar em segundo plano.";}
+        if(status){status.hidden=false;status.textContent="Avaliação parada neste ecrã. Não foi possível confirmar a interrupção no servidor. O pedido já enviado poderá terminar em segundo plano.";}
       }
     }
   }
@@ -1709,7 +1929,15 @@ function stopActiveAssessment(){
   const status=q("stopAssessmentStatus");
   if(status){status.hidden=false;status.textContent="Avaliação parada. Podes editar os dados ou iniciar uma nova avaliação.";}
   toast("Avaliação parada.");
-  void notifyResearchStop(op);
+  void notifyResearchStop(op).then(state=>{
+    if(operationSequence!==op.id||activeOperation||session?.user?.id!==op.owner)return;
+    if(state==="completed"){
+      if(status)status.hidden=true;
+      q("emptyState").classList.add("hidden");
+      setAnalysisButtonState("idle");
+      showPendingResearch(op,"A pesquisa terminou antes da paragem. Retoma para ver o resultado sem repetir a consulta.");
+    }
+  });
 }
 function beginOperation(kind,analysisId=null){
   if(currentHistoryRevision&&!["history","reevaluate","learning","learning-undo","conversation"].includes(kind))throw new Error("Esta avaliação guardada está em modo de consulta. Usa Reavaliar com os mesmos dados para a atualizar.");
@@ -1724,6 +1952,11 @@ function beginOperation(kind,analysisId=null){
   if(q("apiBillingLink"))q("apiBillingLink").hidden=true;
   activeOperation=op;q("pendingResearch")?.classList.add("hidden");setOperationBusy(true);syncElectricSpecsControls();
   if(isAssessment)setAnalysisButtonState("running");
+  if(cancelable){
+    op.startedAt=Date.now();syncLiveStatus(op);
+    op.clock=setInterval(()=>syncLiveStatus(op),1000);
+    op.controller.signal.addEventListener("abort",()=>clearInterval(op.clock),{once:true});
+  }
   return op;
 }
 function assertOperation(op){
@@ -1731,6 +1964,7 @@ function assertOperation(op){
   if(activeOperation!==op||(op.owner&&op.owner!==session?.user?.id))throw new Error("Esta operação já não é a análise ativa.");
 }
 function finishOperation(op){
+  if(op.clock)clearInterval(op.clock);
   if(activeOperation===op){
     activeOperation=null;setOperationBusy(false);
     if(op.isAssessment)setAnalysisButtonState(op.failed?"error":op.resultReady?(op.resultState||"partial"):"idle");
@@ -1762,6 +1996,27 @@ function mergeDeal(settings){
 function resetDealCosts(){
   DEAL={...DEAL,costs:{...DEFAULT_DEAL.costs},risk_reserve:0};
   syncDealForm();
+}
+// Commercial inputs belong to the request. Never read a different car's form on resume.
+// The job and its local checkpoint share this small, photo-free record.
+function captureDealSnapshot(kind,mileageInput,saved=null){
+  const deal=mergeDeal({...(saved?.deal||DEAL),margin_policy_version:1});
+  const manual=saved?"":q("vehicleMargin")?.value?.trim()||"";
+  const targetMargin=saved?saved.targetMargin:manual!==""?Number(manual):deal.target_margin;
+  const conditionOverrides=kind==="analysis"?{}:saved?.conditionOverrides||currentMarketData?.market?.condition_overrides||{};
+  const fixed=kind==="market-refresh"||kind==="reevaluate";
+  return JSON.parse(JSON.stringify({
+    version:1,kind,deal,targetMargin,mileageInput:mileageInput==null?null:Number(mileageInput),conditionOverrides,
+    sourceContext:saved?.sourceContext||(fixed?currentResult?.parameters?.source_context:null),
+    currentPrice:saved?.currentPrice??(fixed?currentResult?.purchase?.currentPrice:null),
+    tax:saved?.tax||(fixed?currentResult?.tax:null)
+  }));
+}
+function readDealSnapshot(record){
+  if(record?.version!==1||!record.deal?.costs||!["analysis","refine","market-refresh","reevaluate"].includes(record.kind))return null;
+  if(record.targetMargin!==null&&!(Number.isFinite(record.targetMargin)&&record.targetMargin>=0))return null;
+  if(record.mileageInput!=null&&!(Number.isInteger(record.mileageInput)&&record.mileageInput>=0&&record.mileageInput<=2000000))return null;
+  return {...record,deal:mergeDeal({...record.deal,margin_policy_version:1}),conditionOverrides:record.conditionOverrides||{}};
 }
 async function loadDealPreferences(){
   if(!session)return;
@@ -1815,6 +2070,7 @@ function makeSnapshot(result,market,reader,entry,marketPayload,calculationKind="
       condition_report:market?.condition_report||null,condition_overrides:market?.condition_overrides||{},
       search_sources:market?.search_sources||[],data_quality:market?.data_quality||{},risk_flags:market?.risk_flags||[],
       market_cache:market?.market_cache||null,input_signature:market?.input_signature||null,
+      research_usage:market?.research_usage||null,
       electric_specs:result?.subject?.ev_specs||null
     },
     reader,
@@ -1847,7 +2103,7 @@ async function persistCompletedAnalysis(analysisId,result,market,reader,entry,ma
   const item={analysisId,snapshot:JSON.parse(JSON.stringify(calculationKind==="tax_simulation"&&currentMarketData?.savedSnapshot?{...currentMarketData.savedSnapshot,result,saved_at:new Date().toISOString(),calculation_kind:calculationKind}:makeSnapshot(result,market,reader,entry,marketPayload,calculationKind)))};
   pendingAnalysisSaves.push(item);syncPendingSaves();
   const saved=await retryPendingSaves();
-  if(saved)clearResearchCheckpoint({analysisId});
+  if(saved)clearResearchCheckpoint({analysisId,jobId:market?.job_id});
   return saved;
 }
 globalThis.saveAutoProTaxSimulation=async function(simulation){
@@ -2298,6 +2554,28 @@ q("removeImage").addEventListener("click",()=>{
 q("resetSearchBtn").addEventListener("click",resetSearchInput);
 q("newSearchBtn").addEventListener("click",resetAnalysisView);
 q("clearAssessmentBtn")?.addEventListener("click",resetAnalysisView);
+q("backgroundBtn")?.addEventListener("click",()=>{
+  const op=activeOperation;
+  if(!op?.jobId||!op.collecting||op.resultReady||!["analysis","resume","reevaluate"].includes(op.kind))return;
+  showPendingResearch(op,"Pesquisa guardada. Podes retomar aqui ou no Histórico sem iniciar outra consulta.");
+  op.controller.abort();
+  stopProgress();finishOperation(op);
+});
+q("stopPendingBtn")?.addEventListener("click",async()=>{
+  const pending=pendingResearch;
+  if(activeOperation||!pending?.jobId||!session)return;
+  const button=q("stopPendingBtn");
+  button.disabled=true;q("resumeResearchBtn").disabled=true;
+  const owner=session.user.id;
+  const status=await notifyResearchStop({...pending,owner,token:session.access_token});
+  button.disabled=false;
+  if(!activeOperation)q("resumeResearchBtn").disabled=false;
+  if(pending!==pendingResearch||session?.user?.id!==owner||activeOperation)return;
+  if(status==="cancelled"){
+    clearResearchCheckpoint(pending);pendingResearch=null;q("pendingResearch").classList.add("hidden");
+    setAnalysisButtonState("stopped");toast("Pesquisa parada.");
+  }else q("pendingResearchText").textContent=status==="completed"?"A pesquisa já terminou. Retoma para ver o resultado.":"Não foi possível confirmar a paragem. Consulta o estado no histórico.";
+});
 q("stopAssessmentBtn")?.addEventListener("click",stopActiveAssessment);
 q("refineStopAssessmentBtn")?.addEventListener("click",stopActiveAssessment);
 q("dismissNoticeBtn")?.addEventListener("click",()=>{
@@ -2387,13 +2665,16 @@ function researchCheckpointKey(){return "cap:research-checkpoint:"+(session?.use
 function rememberResearchCheckpoint(operation){
   if(!operation?.analysisId)return;
   try{localStorage.setItem(researchCheckpointKey(),JSON.stringify({analysisId:operation.analysisId,jobId:operation.jobId||null,savedAt:Date.now(),
-    ...(operation.reevaluation?{reevaluation:operation.reevaluation,requestKey:operation.requestKey}:{})}));}catch{}
+    requestKey:operation.requestKey,dealSnapshot:operation.dealSnapshot,reevaluation:operation.reevaluation}));}catch{}
 }
 function clearResearchCheckpoint(operation){
   if(!operation?.analysisId)return;
   try{
     const saved=JSON.parse(localStorage.getItem(researchCheckpointKey())||"null");
-    if(saved?.analysisId===operation?.analysisId)localStorage.removeItem(researchCheckpointKey());
+    if(saved?.analysisId!==operation.analysisId)return;
+    if(saved.jobId&&operation.jobId&&saved.jobId!==operation.jobId)return;
+    if(saved.requestKey&&operation.requestKey&&saved.requestKey!==operation.requestKey)return;
+    localStorage.removeItem(researchCheckpointKey());
   }catch{}
 }
 function restoreResearchCheckpoint(){
@@ -2406,15 +2687,18 @@ function restoreResearchCheckpoint(){
   }catch{}
 }
 function showMarketProgress(data={}){
-  const detail=data.progress;if(!detail)return;
+  const detail=data.progress||{};
+  const op=typeof activeOperation!=="undefined"?activeOperation:null;
+  if(op&&Number.isFinite(detail.elapsed_seconds))op.startedAt=Math.min(op.startedAt,Date.now()-detail.elapsed_seconds*1000);
+  if(op&&typeof syncLiveStatus==="function")syncLiveStatus(op);
+  if(!data.progress)return;
   const v=detail.vehicle||{};
   const vehicle=[v.make,v.model,v.year,v.mileage_km!=null?Number(v.mileage_km).toLocaleString("pt-PT")+" km":null].filter(Boolean).join(" · ");
-  const seconds=Math.max(0,Number(detail.elapsed_seconds)||0);
-  const elapsed=seconds>=60?Math.floor(seconds/60)+" min "+seconds%60+" s":seconds+" s";
   const identified=detail.stage!=="identify"&&!!v.make;
-  const title=identified?(detail.search_step>0?"A alargar a pesquisa de mercado…":"Viatura identificada · a pesquisar preços…"):"A ler os dados da viatura…";
-  const searches=detail.searches_completed?detail.searches_completed+" consulta(s) concluída(s).":"";
-  progress(title,[vehicle,elapsed,searches,"Podes sair e retomar esta avaliação; não precisas de reenviar as fotografias."].filter(Boolean).join(" · "));
+  const queued=(detail.status||data.status)==="queued";
+  const title=identified?(queued?"A aguardar preços":detail.search_step>0?"A alargar a pesquisa":"A comparar anúncios"):"A identificar a viatura";
+  const searches=detail.searches_completed?detail.searches_completed+" consultas concluídas":"";
+  progress(title,[vehicle,searches].filter(Boolean).join(" · ")||"A consultar os dados disponíveis.");
 }
 function waitForMarketPoll(operation){
   return new Promise(resolve=>{
@@ -2426,9 +2710,13 @@ function waitForMarketPoll(operation){
     if(operation.controller?.signal.aborted)finish();
   });
 }
+function assessmentInputKey(){
+  return JSON.stringify([q("vehicleUrl").value.trim(),q("vehicleMileage").value.trim(),q("vehicleMargin").value.trim(),imageGeneration]);
+}
 function showPendingResearch(operation,message){
   rememberResearchCheckpoint(operation);
-  pendingResearch={jobId:operation.jobId||null,analysisId:operation.analysisId||null};
+  pendingResearch={input:operation.jobId&&operation.kind?assessmentInputKey():null,jobId:operation.jobId||null,analysisId:operation.analysisId||null,requestKey:operation.requestKey||null};
+  if(q("stopPendingBtn"))q("stopPendingBtn").hidden=!pendingResearch.jobId;
   const panel=q("pendingResearch");if(!panel)return;
   panel.classList.remove("hidden");q("pendingResearchText").textContent=message;
 }
@@ -2444,7 +2732,9 @@ function pendingMarketResponse(data,status){
 function invalidMarketResponse(){
   return Object.assign(new Error("O serviço devolveu uma resposta incompleta. A pesquisa guardada pode ser retomada."),{code:"invalid_service_response"});
 }
-async function pollMarketJob(jobId,operation,timeoutMs=8*60*1000){
+async function pollMarketJob(jobId,operation,timeoutMs=90000){
+  operation.collecting=true;
+  if(typeof syncLiveStatus==="function")syncLiveStatus(operation);
   const startedAt=Date.now();let consecutiveNetworkFailures=0,firstPoll=true;
   while(true){
     assertOperation(operation);
@@ -2486,13 +2776,15 @@ async function pollMarketJob(jobId,operation,timeoutMs=8*60*1000){
       }
       throw error;
     }
+    operation.collecting=false;
+    if(typeof syncLiveStatus==="function")syncLiveStatus(operation);
     return poll.data;
   }
 }
 async function runMarketAnalysis(payload,operation){
   assertOperation(operation);
   rememberResearchCheckpoint(operation);
-  const requestBody={...payload,dealer_memories:(payload.dealer_memories||[]).filter(r=>r.effect?.mode!=="supervised"),analysis_id:operation.analysisId,request_key:operation.requestKey};
+  const requestBody={...payload,dealer_memories:(payload.dealer_memories||[]).filter(r=>r.effect?.mode!=="supervised"),analysis_id:operation.analysisId,request_key:operation.requestKey,deal_snapshot:operation.dealSnapshot};
   let start=null;
   for(let attempt=0;attempt<2;attempt++){
     assertOperation(operation);
@@ -2530,20 +2822,23 @@ async function runMarketAnalysis(payload,operation){
 async function resumePendingAnalysis(jobId=null,analysisId=null){
   if(!session||activeOperation||(!jobId&&!analysisId))return;
   const owner=session.user.id;
+  let checkpoint;
+  try{checkpoint=JSON.parse(localStorage.getItem(researchCheckpointKey())||"null");}catch{}
   let query=db.from("cap_jobs").select("id,analysis_id,request_key,status,context,created_at").eq("user_id",owner);
   if(jobId)query=query.eq("id",jobId);
-  else if(analysisId)query=query.eq("analysis_id",analysisId);
+  else if(analysisId){
+    query=query.eq("analysis_id",analysisId);
+    if(checkpoint?.analysisId===analysisId&&checkpoint.requestKey)query=query.eq("request_key",checkpoint.requestKey);
+  }
   let jobs,error;
   try{({data:jobs,error}=await storageRequest(query.order("created_at",{ascending:false}).limit(1)));}
   catch(failure){if(session?.user?.id===owner)toast(failure.message);return;}
   if(session?.user?.id!==owner||activeOperation)return;
   if(error||!jobs?.length){if(jobId||analysisId)toast("Não foi possível recuperar o pedido. Consulta o histórico ou inicia uma nova avaliação.");return;}
   const job=jobs[0];
-  let checkpoint;
-  try{checkpoint=JSON.parse(localStorage.getItem(researchCheckpointKey())||"null");}catch{}
-  if(job.context?.force_market_refresh&&checkpoint?.analysisId===job.analysis_id
-    &&(checkpoint.jobId===job.id||!checkpoint.jobId&&checkpoint.requestKey===job.request_key)
-    &&checkpoint.reevaluation?.analysisId===job.analysis_id){
+  const sameRequest=checkpoint?.analysisId===job.analysis_id&&
+    (checkpoint.jobId===job.id||!checkpoint.jobId&&!!job.request_key&&checkpoint.requestKey===job.request_key);
+  if(job.context?.force_market_refresh&&sameRequest&&checkpoint.reevaluation?.analysisId===job.analysis_id){
     return reevaluateCurrentAssessment({resumeJobId:job.id,context:checkpoint.reevaluation});
   }
   let analysis;
@@ -2552,8 +2847,17 @@ async function resumePendingAnalysis(jobId=null,analysisId=null){
   if(session?.user?.id!==owner||activeOperation)return;
   if(!analysis)return;
   clearSavedRevisionView();
-  if(currentAnalysisId!==job.analysis_id)resetDealCosts();
-  const operation=beginOperation("resume",job.analysis_id);operation.jobId=job.id;rememberResearchCheckpoint(operation);
+  const saved=readDealSnapshot(job.context?.deal_snapshot)||readDealSnapshot(sameRequest&&checkpoint.dealSnapshot);
+  // Legacy jobs without saved assumptions must not inherit another vehicle's margin or costs.
+  DEAL=mergeDeal(saved?.deal||DEFAULT_DEAL);
+  auctionLocationOverride=null;
+  if(currentAnalysisId!==job.analysis_id)resetSearchInput({announce:false,focus:false});
+  q("vehicleMargin").value=saved?.targetMargin==null?"":String(saved.targetMargin);
+  const operation=beginOperation("resume",job.analysis_id);
+  operation.jobId=job.id;
+  operation.requestKey=job.request_key||(sameRequest&&checkpoint.requestKey)||operation.requestKey;
+  operation.dealSnapshot=saved;
+  rememberResearchCheckpoint(operation);
   currentAnalysisId=job.analysis_id;
   currentVehicle=null;currentResult=null;publishAssessment(null);
   currentMarketData=null;lastAnalysisContext=null;
@@ -2563,25 +2867,34 @@ async function resumePendingAnalysis(jobId=null,analysisId=null){
     progress("A retomar a pesquisa…","A pesquisa anterior ficou guardada. Vou continuar do ponto onde parou.");
     const market=await pollMarketJob(job.id,operation);
     assertOperation(operation);
-    const subject=market.subject||analysis.vehicle||{};
+    market.job_id=job.id;
+    const subject={...(market.subject||analysis.vehicle||{})};
+    const km=saved?.mileageInput??job.context?.mileage_input_km;
+    if(Number.isInteger(km)&&km>=0)Object.assign(subject,{mileage_km:km,mileage_estimated:false,mileage_estimate:null});
+    market.subject=subject;
+    if(saved)market.condition_overrides=saved.conditionOverrides;
     const allRules=await loadMemories().catch(()=>[]);
     assertOperation(operation);
     const memories=relevantMemories(allRules,subject);
     const result=evaluatePurchase({
       subject,comparables:Array.isArray(market.comparables)?market.comparables:[],
       source_url:analysis.source_url,
-      current_purchase_price:typeof subject.price==="number"&&subject.price>0?subject.price:null,
-      tax:{mode:subject.vat_deductible===true?"deductible":"gross",vat_rate:.23},
-      source_context:sourceContextFor(analysis.source_url,market),
+      current_purchase_price:saved?.currentPrice??(typeof subject.price==="number"&&subject.price>0?subject.price:null),
+      tax:{mode:saved?.tax?.mode||(subject.vat_deductible===true?"deductible":"gross"),vat_rate:saved?.tax?.vatRate??saved?.tax?.vat_rate??.23},
+      source_context:saved?.sourceContext||sourceContextFor(analysis.source_url,market),
       ...conditionCostContext(market),costs:DEAL.costs,risk_flags:market.risk_flags||[],target_margin:DEAL.target_margin,minimum_margin:DEAL.minimum_margin
     });
     result.market.comment=market.market_comment||"";result.market.dealer_memories=memories;
+    if(!saved)result.warnings.push("Pesquisa antiga sem premissas guardadas. Confirma a margem, os custos e a reserva antes de decidir.");
     for(const rule of memories)result.warnings.push("Orientação considerada: "+rule.statement);
     const entry={sourceUrl:analysis.source_url,sourceDomain:analysis.source_domain,registration:market.subject?.registration||job.context?.registration_data?.registration||null,mode:job.context?.input_mode||"url"};
     const reader=analysis.reader||{};
-    const marketPayload={url:analysis.source_url,dealer_memories:allRules.slice(0,12),registration_data:market.registration_data||job.context?.registration_data||null,refinement_history:job.context?.refinement_history||[]};
-    currentMarketData={market,reader,entry,sourceHost:analysis.source_domain||"manual",marketPayload,allRules};
+    const url=assessmentSourceUrl(entry);
+    const marketPayload={url,mode:entry.mode,registration:entry.registration,description:job.context?.manual_description||assessmentDescription(subject),
+      mileage_input_km:km??null,dealer_memories:allRules.slice(0,12),registration_data:market.registration_data||job.context?.registration_data||null,refinement_history:job.context?.refinement_history||[]};
+    currentMarketData={market,reader,entry,url,sourceHost:analysis.source_domain||"manual",marketPayload,allRules};
     lastAnalysisContext=currentMarketData;
+    restoreAssessmentInput(result,entry);
     const missing=missingVehicleFields(subject,market);
     const blocking=blockingVehicleFields(missing);
     if(blocking.length){
@@ -2592,10 +2905,14 @@ async function resumePendingAnalysis(jobId=null,analysisId=null){
     renderResult(result,currentMarketData.sourceHost,market.risk_flags||[]);
     q("pendingResearch")?.classList.add("hidden");pendingResearch=null;
     if(missing.length)showVehicleFollowup(subject,missing,{scroll:false});
-    await persistCompletedAnalysis(job.analysis_id,result,market,reader,entry,marketPayload,"resume");
+    await persistCompletedAnalysis(job.analysis_id,result,market,reader,entry,marketPayload,saved?.kind==="reevaluate"?"reevaluation":"resume");
     addMsg("assistant","Retomei e concluí a pesquisa que tinha ficado pendente.");
   }catch(error){
     if(operation.cancelled||activeOperation!==operation)return;
+    if(error.cancelled||error.code==="market_job_cancelled"){
+      clearResearchCheckpoint(operation);pendingResearch=null;
+      operation.resultReady=true;operation.resultState="stopped";toast("Pesquisa parada.");return;
+    }
     console.warn("Retoma CAP:",error);
     if(error.recoverable)showPendingResearch(operation,error.message);
     else showAssessmentFailure(error,operation);
@@ -2607,6 +2924,10 @@ q("analyzeForm").addEventListener("submit",async ev=>{
   ev.preventDefault();
   if(activeOperation){toast("Já existe uma análise em curso.");return}
   if(preparingImages){toast("Aguarda a preparação das fotografias.");return}
+  if(pendingResearch?.input&&!q("pendingResearch").classList.contains("hidden")&&pendingResearch.input===assessmentInputKey()){
+    if(!q("resumeResearchBtn").disabled)await resumePendingAnalysis(pendingResearch.jobId,pendingResearch.analysisId);
+    return;
+  }
   let entry,mileageInput;
   const rawInput=q("vehicleUrl").value.trim();
   if(!rawInput&&!selectedImageData){toast("Escreve uma matrícula, cola um link, dita ou anexa uma fotografia.");return}
@@ -2621,6 +2942,7 @@ q("analyzeForm").addEventListener("submit",async ev=>{
   clearSavedRevisionView();
   resetDealCosts();
   const operation=beginOperation("analysis");
+  operation.dealSnapshot=captureDealSnapshot("analysis",mileageInput);
   const imagesForAnalysis=selectedImages.map(image=>image.data);
   const url=entry.url;
   q("auto1Connection").classList.add("hidden");
@@ -2629,7 +2951,7 @@ q("analyzeForm").addEventListener("submit",async ev=>{
   currentAnalysisId=null;currentVehicle=null;currentResult=null;publishAssessment(null);currentMarketData=null;lastAnalysisContext=null;auctionLocationOverride=null;q("chat").innerHTML="";conversation=[];
 
   try{
-    progress("A ler o anúncio…","A identificar a fonte e preparar a análise.");
+    progress(entry.registration?"A identificar a viatura":"A preparar a avaliação",entry.registration||"A ler os dados enviados.");
     operation.analysisId=await createAnalysis(entry.sourceUrl,entry.sourceDomain);
     assertOperation(operation);
     currentAnalysisId=operation.analysisId;
@@ -2707,7 +3029,7 @@ q("analyzeForm").addEventListener("submit",async ev=>{
     let allRules=[],memoryWarning="";
     try{allRules=await loadMemories()}catch(error){memoryWarning=error.message}
     assertOperation(operation);
-    progress("A pesquisar o mercado…","A normalizar a viatura e procurar concorrência profissional em Portugal.");
+    progress(entry.registration?"A consultar a matrícula":"A pesquisar o mercado",entry.registration||"A procurar anúncios profissionais em Portugal.");
     const marketPayload={
       url:url?.toString()||null,description:entry.description,registration:entry.registration||null,mode:entry.mode,mileage_input_km:mileageInput,
       page:reader.page||{},image_data_urls:imagesForAnalysis,dealer_memories:allRules.filter(rule=>rule.effect?.mode!=="supervised").slice(0,200),refinement_history:[]
@@ -2773,6 +3095,10 @@ q("analyzeForm").addEventListener("submit",async ev=>{
     addMsg("assistant",completion);await storeMessage("assistant",completion);
   }catch(err){
     if(operation.cancelled||activeOperation!==operation)return;
+    if(err.cancelled||err.code==="market_job_cancelled"){
+      clearResearchCheckpoint(operation);
+      operation.resultReady=true;operation.resultState="stopped";toast("Pesquisa parada.");return;
+    }
     if(err.recoverable){showPendingResearch(operation,err.message);return}
     if(currentResult){toast("A avaliação está disponível. "+String(err?.message||err));return}
     const message=showAssessmentFailure(err,operation);
@@ -2924,12 +3250,12 @@ async function confirmTeachingFeedback(confirmation="Confirmo o valor apresentad
   if(activeOperation||!proposal||proposal.owner!==session?.user?.id||proposal.analysisId!==currentAnalysisId)return;
   const operation=beginOperation("learning",currentAnalysisId);
   try{
-    await saveSupervisedFeedback(proposal.kind,proposal.value);
+    const saved=await saveSupervisedFeedback(proposal.kind,proposal.value);
     assertOperation(operation);
     pendingTeachingFeedback=null;q("teachingFeedback").hidden=true;
     addMsg("user",confirmation);appendRefineDialogMessage("user",confirmation);
     await storeMessage("user",confirmation,[],operation);
-    const reply=(proposal.kind==="margin"?"Margem de ":"Estimativa de revenda de ")+fmt(proposal.value)+" guardada. Será considerada nas próximas avaliações de viaturas semelhantes.";
+    const reply=(proposal.kind==="margin"?"Margem de ":"Estimativa de revenda de ")+fmt(proposal.value)+". "+feedbackReceipt(saved);
     teachingReply(reply,"Aprendizagem guardada");
     await storeMessage("assistant",reply,[],operation);
     q("teachingInput").value="";q("refineInput").value="";
@@ -2984,6 +3310,7 @@ async function refineEvaluation(text,{aiData=null,alreadyShown=false,confirmedId
   const wasVehicleFollowup=awaitingVehicleDetails;
   const wasIdentityQuestion=!!pendingVehicleIdentity;
   const operation=beginOperation("refine",currentAnalysisId);
+  operation.dealSnapshot=captureDealSnapshot("refine",confirmedIdentity?(lastAnalysisContext.marketPayload?.mileage_input_km??null):null);
   clearIdentityQuestion();
   const button=q("refineBtn"),originalButtonText=button.textContent;
   q("refineInput").disabled=true;button.textContent="A analisar…";
@@ -3196,6 +3523,7 @@ async function reevaluateCurrentAssessment({resumeJobId=null,context=null}={}){
   }
   const saved=context||reevaluationContext();
   const operation=beginOperation("reevaluate",saved.analysisId);
+  operation.dealSnapshot=captureDealSnapshot("reevaluate",saved.subject.mileage_estimated?null:saved.subject.mileage_km??null,saved);
   cancelElectricSpecsResearch({clearAttempts:true});
   if(resumeJobId&&saved.requestKey)operation.requestKey=saved.requestKey;
   saved.requestKey=operation.requestKey;
@@ -3260,6 +3588,7 @@ async function refreshMarketSnapshot(){
   if(activeOperation){toast("Aguarda a análise que está em curso.");return}
   if(!currentMarketData||!currentVehicle||!currentAnalysisId){toast("Faz primeiro uma avaliação.");return}
   const operation=beginOperation("market-refresh",currentAnalysisId);
+  operation.dealSnapshot=captureDealSnapshot("market-refresh",currentVehicle.mileage_estimated?null:currentVehicle.mileage_km??null);
   try{
     progress("A atualizar o mercado…","A identidade da viatura fica fixa; vou apenas renovar os comparáveis.");
     const payload={
@@ -3339,6 +3668,7 @@ db.auth.onAuthStateChange((_event,data)=>{
       if(activeOperation.isAssessment&&!activeOperation.resultReady)rememberResearchCheckpoint(activeOperation);
       activeOperation.controller?.abort();activeOperation=null;setOperationBusy(false);
     }
+    stopProgress();pendingResearch=null;q("pendingResearch")?.classList.add("hidden");
     cancelImagePreparation();imageGeneration++;
     learningRulesCache=[];learningOwner=null;
   }

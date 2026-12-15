@@ -201,3 +201,36 @@ button:disabled{cursor:wait;opacity:.55}
 #emptyState #apiBillingLink{display:block;min-height:44px;padding:12px 0;color:#ff9c65;font-weight:700;text-decoration:underline}
 #emptyState #apiBillingLink[hidden]{display:none!important}
 #dismissNoticeBtn{display:block;margin-left:auto;min-height:44px;color:#ff8a50;border:1px solid #ff6b24;background:#101216}
+
+/* Keep the live status, the two distinct stop actions and resume next to the request. */
+#analyzeForm :is(#progressPanel,#pendingResearch){display:block;border:1px solid #444854;background:#171a22;border-radius:12px;padding:13px 15px;margin-top:10px;overflow-wrap:anywhere;line-height:1.42;text-align:left;color:#fafafa;font-size:14px}
+#progressPanel .work-head,#pendingResearch .resume-actions{display:flex;align-items:center;justify-content:space-between;gap:8px}
+#progressPanel #workTime{flex:none;color:#facc15;font-size:14px;font-weight:650;font-variant-numeric:tabular-nums}
+#analyzeForm #progressPanel small{color:#d0d5df;font-size:13px;margin-top:4px}
+#analyzeForm #progressPanel #workHint{color:#ffbf92}
+#analyzeForm #progressPanel button,#analyzeForm #pendingResearch button,#priceReview button{margin-top:10px;min-height:44px;background:#282c36;color:#fff;border:1px solid #505662;font-size:14px;padding:9px 12px;width:100%;border-radius:9px;white-space:normal}
+#analyzeForm #pendingResearch #stopPendingBtn{color:#ffb6ab}
+#analyzeForm #pendingResearch #resumeResearchBtn{background:#ff762f;color:#15161a;border-color:#ff762f}
+#analyzeForm #analyzeBtn[data-state="indicative"]{background:#facc15;border-color:#facc15;color:#372411;line-height:1.22}
+#analyzeForm #analyzeBtn[data-state="indicative"]:after{content:""}
+#priceReview summary{color:#ffac82}
+#priceReview .review-row{border-top:1px solid #424856;display:grid;grid-template-columns:1fr;gap:5px;margin:12px 0;padding-top:10px;font-size:14px}
+#priceReview .review-row a{display:block;color:#ffbd98;line-height:1.5;padding:6px 0;overflow-wrap:anywhere}
+#priceReview .review-row small{color:#c6cddd}
+#priceReview button{margin:0}
+#analyzeForm #backgroundBtn[hidden],#analyzeForm #workHint[hidden],#analyzeForm #stopPendingBtn[hidden],#priceReview[hidden]{display:none!important}
+#app #marginPreview{white-space:normal;line-height:1.25}
+
+/* The decision badge uses a pale background on the dark card. */
+.cockpit-theme .result #purchaseSignal{color:#243b53;max-width:100%;white-space:normal;overflow-wrap:anywhere;line-height:1.35}
+.cockpit-theme .result #purchaseSignal:before{flex:none}
+.cockpit-theme .result #purchaseSignal.amber{color:#674709}
+.cockpit-theme .result #purchaseSignal.red{color:#90202d}
+.cockpit-theme .result #purchaseSignal.green{color:#145c35}
+.cockpit-theme .result .decision-side #currentPrice{color:#edf0f7}
+@media(max-width:420px){
+  .cockpit-theme .result .decision-card{grid-template-columns:minmax(0,1fr);align-items:start}
+  .cockpit-theme .result .decision-side{border-top:1px solid #393e49;border-left:0;padding:12px 0 0}
+  .cockpit-theme .result .decision-side #currentPrice{display:inline-block;margin-right:8px;vertical-align:middle}
+  .cockpit-theme .result #purchaseSignal{vertical-align:middle;margin:4px 0}
+}

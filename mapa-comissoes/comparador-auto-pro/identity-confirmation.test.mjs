@@ -10,7 +10,7 @@ const observed=new Date().toISOString();
 const professional=i=>({...subject,price:31500+i*250,mileage_km:50000+i*2500,url:'https://stand'+i+'.example/car/'+i,
   source_domain:'stand'+i+'.example',listing_id:'listing-'+i,seller_type:'professional',seller_name:'Stand '+i,
   country:'PT',availability:'available',price_basis:'gross',observed_at:observed,
-  evidence:{verified:true,observed_at:observed,source:'web_search',source_url_verified:true}});
+  evidence:{verified:true,observed_at:observed,source:'web_search',source_url_verified:true,price_verified:true,price_check:"match"}});
 const input={subject,comparables:[professional(1),professional(2),professional(3)],target_margin:3500,
   costs:{transport:150,reconditioning:450,warranty_reserve:350},risk_reserve:200};
 
