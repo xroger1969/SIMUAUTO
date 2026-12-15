@@ -24,7 +24,7 @@ const professional=(i,overrides={})=>({
   availability:"available",
   price_basis:"gross",
   observed_at:observed,
-  evidence:{verified:true,observed_at:observed,source:"web_search",source_url_verified:true},
+  evidence:{verified:true,observed_at:observed,source:"web_search",source_url_verified:true,price_verified:true,price_check:"match"},
   price:31500+i*250,
   mileage_km:50000+i*2500,
   ...overrides

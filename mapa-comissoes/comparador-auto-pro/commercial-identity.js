@@ -47,6 +47,19 @@ function miniDerivative(vehicle={}){
   const variant=text.match(/\b(cooper|one)\s+(s\s*e|s\s*d|d|s|e|c)\b/);
   return variant?variant[1]+" "+variant[2].replace(/\s+/g,""):null;
 }
+
+const isMercedes=make=>["mercedes","mercedes benz","mercedes-benz","mercedesbenz"].includes(norm(make));
+const claBody=/\b(?:sb|shooting[\s-]*brake|x11[78])\b/i;
+const claCoupe=/\b(?:coupe|berlina|sedan|c11[78])\b/i;
+function isCla(value){
+  return /^(?:mercedes(?: benz)?\s+)?(?:classe\s+)?(?:amg\s+)?cla(?=\d|\s|$)/.test(norm(value).replace(/[-_]+/g," "));
+}
+function claDerivative(text){
+  // Only commercial badges, never generation codes, engine size or advertised hp.
+  const badge=norm(text).replace(/[-_]+/g," ").replace(/\bcla(?=\d)/g,"cla ")
+    .match(/\b(35|45|180|200|220|250|260|350)\s*(?:amg\s*)?([des])?\b(?!\s*(?:cv|hp|kw)\b)/);
+  return badge?badge[1]+(badge[2]||""):"";
+}
 function normalizeVehicleIdentity(vehicle={}){
   const v={...vehicle},raw=vehicle.commercial_identity?.raw||{make:vehicle.make??null,model:vehicle.model??null,trim:vehicle.trim??null,drivetrain:vehicle.drivetrain??null};
   let model=String(v.model||"").trim(),trim=String(v.trim||"").trim();
@@ -89,6 +102,26 @@ function normalizeVehicleIdentity(vehicle={}){
     if(modelTrim&&!trim)trim=modelTrim;
     else if(modelTrim&&fromModel&&!fromTrim&&!norm(trim).includes(norm(modelTrim)))trim=modelTrim+" "+trim;
   }
+  // Keep the body on the model, not in the trim. "CLA" alone is not proof
+  // of a Shooting Brake, even if its power and year happen to coincide.
+  if(isMercedes(make)&&isCla(model)){
+    const body=norm([model,trim,v.body_type,v.generation].filter(Boolean).join(" "));
+    const fromModel=claDerivative(model),fromTrim=claDerivative(trim);
+    if((fromModel&&fromTrim&&fromModel!==fromTrim)||(claBody.test(body)&&claCoupe.test(body)))v.cla_identity_conflict=true;
+    if(claBody.test(body)){
+      const clean=value=>value.replace(/\b(?:sb|shooting[\s-]*brake|x11[78])\b/ig," ")
+        .replace(/[-_()]+/g," ").replace(/\s+/g," ").trim();
+      const variant=clean(model.replace(/^.*?\bcla(?=\d|\s|-|$)/i,""));
+      trim=clean(trim);
+      const generation=body.match(/\bx11[78]\b/);
+      if(generation&&!known(v.generation))v.generation=generation[0].toUpperCase();
+      if(fromModel&&!fromTrim){
+        const words=new Set(norm(variant).split(" "));
+        trim=[variant,...trim.split(" ").filter(word=>!words.has(norm(word)))].join(" ").trim();
+      }
+      model="CLA Shooting Brake";
+    }
+  }
   const explicitDrive=known(v.drivetrain)?canonicalDrive(v.drivetrain):"";
   const joinedDrive=canonicalDrive(joined);
   const inferredDrive=["awd","rwd","fwd"].includes(joinedDrive)?joinedDrive:"";
@@ -106,7 +139,7 @@ function normalizeVehicleIdentity(vehicle={}){
   return {...v,make:canonicalMake,model:model||v.model,trim:trim||null,
     fuel:known(v.fuel)?fuel(v.fuel):v.fuel,
     drivetrain:explicitDrive||inferredDrive||v.drivetrain||null,
-    commercial_identity:{version:"commercial-v3",raw,variant,
+    commercial_identity:{version:"commercial-v4",raw,variant,
       drivetrain_conflict:vehicle.commercial_identity?.drivetrain_conflict===true||(!!explicitDrive&&!!inferredDrive&&explicitDrive!==inferredDrive)}};
 }
 function explicitVariantMatch(s,c){
@@ -126,6 +159,7 @@ function toleratedPowerDifference(s,c){
   return explicitVariantMatch(s,c)&&Math.min(a,b)>=150&&Math.abs(a-b)<=200&&Math.max(a,b)/Math.min(a,b)<=1.8;
 }
 function commercialExclusion(c){
+  if(c.evidence?.price_check==="conflict")return "preço diferente do confirmado na fonte";
   if(known(c.availability)&&["sold","unavailable","removed","expired","vendido","indisponivel"].includes(norm(c.availability)))return "anúncio vendido ou indisponível";
   if(known(c.country)&&!["pt","portugal","unknown","desconhecido"].includes(norm(c.country)))return "anúncio fora de Portugal";
   if(known(c.price_basis)&&!["gross","unknown"].includes(norm(c.price_basis)))return "preço final com IVA não confirmado";
@@ -145,7 +179,8 @@ function modelKey(make,model){
   if(m==="volkswagen"||m==="vw")v=v.replace(/^id[.\s]?([3-7])(?=\s|$)/,"id $1");
   if(m==="bmw")v=v.replace(/\b([1-8]\d{2})\s+(xe|xd|xi|d|i|e)\b/g,"$1$2");
   if(m==="citroen")v=v.replace(/\bgrand c4 picasso\b/g,"c4 grand picasso");
-  if(["mercedes","mercedes benz","mercedes-benz","mercedesbenz"].includes(m)){
+  if(isMercedes(m)){
+    if(isCla(v)&&claBody.test(v))return "cla shooting brake";
     const mv=v.replace(/[-_]+/g," ").replace(/\s+/g," ");
     // Portais alternam entre "Classe A", "A 180 d", "A180d" e códigos W/V.
     // Canonicalizar a família sem confundir CLA/GLA/Classe B.
@@ -169,7 +204,7 @@ function modelFamilyKey(make,model){
   if(m==="mini"&&miniFamily(model))return miniFamily(model);
 
   // Famílias com sintaxe própria: são tratadas antes do fallback genérico.
-  if(["mercedes","mercedes benz","mercedes-benz","mercedesbenz"].includes(m))return v;
+  if(isMercedes(m))return v;
 
   if(m==="tesla"){
     const hit=v.match(/^model\s*([3sxy])(?:\s|$)/);
@@ -262,6 +297,14 @@ function modelMatchLevel(s,c){
     const sa=miniDerivative(s),cb=miniDerivative(c);
     if(s.mini_version_conflict||c.mini_version_conflict||(sa&&cb&&sa!==cb))return 0;
   }
+  if(isMercedes(s.make)&&isMercedes(c.make)){
+    if(s.cla_identity_conflict||c.cla_identity_conflict)return 0;
+    if(isCla(s.model)&&isCla(c.model)){
+      if(claBody.test(s.model)!==claBody.test(c.model))return 0;
+      const a=claDerivative(s.model+" "+(s.trim||"")),b=claDerivative(c.model+" "+(c.trim||""));
+      if(a&&b&&a!==b)return 0;
+    }
+  }
   const a=modelKey(s.make,s.model),b=modelKey(c.make,c.model);
   if(a===b)return 2;
   const addedVersion=(short,long)=>short.length>=3&&long.startsWith(short+" ")
@@ -312,6 +355,16 @@ function vehicleFingerprint(c){
   const seller=norm(c.seller_id||c.seller_name);
   if(!seller)return null;
   return "seller:"+seller+"|"+keys.map(k=>k==="model"?modelKey(c.make,c.model):norm(c[k])).join("|");
+}
+function listingKey(c,canonical){
+  const id=String(c?.listing_id??"").trim();
+  if(!canonical||!id||/^(?:0+|[-.?_]+|n[./ ]?a|n[./ ]?d|none|null|undefined|unknown|desconhecid[oa]|sem (?:id|referência)|por confirmar|indispon[ií]vel|not available)$/i.test(id))return null;
+  // Derive the portal from the actual URL. A model-provided domain cannot
+  // separate two links with the same id or conflate independent dealers.
+  let host=new URL(canonical).hostname.replace(/\.$/,"");
+  const portal=host.match(/(?:^|\.)(standvirtual\.com|piscapisca\.pt|olx\.pt)$/);
+  if(portal)host=portal[1];
+  return host+"|"+id;
 }
 
 function monthIndex(v){
@@ -376,6 +429,50 @@ function variantSimilarity(s,c){
   const a=derivativeCode(s),b=derivativeCode(c);
   if(a&&b&&a===b)return 1;
   return trimSimilarity(s?.trim,c?.trim);
+}
+
+function transmissionType(value){
+  const label=norm(value);
+  if(/\b(auto|automatic[ao]?|automatique|dsg|cvt|edc|dct|dupla embreagem|dupla embraiagem)\b/.test(label))return "automatic";
+  if(/\b(manual|mecanica)\b/.test(label))return "manual";
+  return "";
+}
+const specified=v=>!!norm(v)&&!/^(?:unknown|desconhecid[oa]|por confirmar|n\/a|n\/d|[-?]+)$/.test(norm(v));
+// One evidence contract for price, estimated mileage, confidence and buying advice.
+// Similar cars with incomplete data may still support a provisional indication.
+function evidenceGap(c,config,s){
+  const e=c?.evidence;
+  if(sellerType(c)==="private")return "anúncio particular — fora da referência profissional";
+  if(sellerType(c)!=="professional")return "vendedor não confirmado — fora da referência profissional";
+  if(e?.verified!==true||e.source_url_verified!==true||!listingUrl(c.url))return "fonte profissional por confirmar";
+  if(c.country!=="PT"||c.availability!=="available"||c.price_basis!=="gross")return "localização, disponibilidade ou preço final por confirmar";
+  if(!(num(c.price)>0)||commercialExclusion(c))return "preço final por confirmar";
+  // A URL in a search result alone never establishes the cash asking price.
+  if(e.price_verified!==true||!["match","manual"].includes(e.price_check))return "preço a pronto por confirmar na fonte";
+  const dates=[e.observed_at||c.observed_at];
+  if(e.price_checked_at)dates.push(e.price_checked_at);
+  for(const date of dates){
+    const age=Date.now()-Date.parse(date||"");
+    if(!Number.isFinite(age)||age < -3600000||age>num(config.maxEvidenceAgeDays,7)*86400000)return "data da referência inválida ou desatualizada";
+  }
+  if(![c.make,c.model,c.fuel].every(specified))return "marca, modelo ou combustível por confirmar";
+  const year=Number(c.year),km=Number(c.mileage_km);
+  if(!Number.isInteger(year)||year<1950||year>new Date().getFullYear()+1)return "ano por confirmar";
+  if(c.mileage_estimated||!specified(c.mileage_km)||!Number.isInteger(km)||km<0||km>2000000)return "quilómetros por confirmar";
+  const a=transmissionType(s.transmission),b=transmissionType(c.transmission);
+  if(a&&b&&a!==b)return "caixa de velocidades diferente";
+  if(specified(s.trim)&&(!specified(c.trim)||variantSimilarity(s,c)===0))return "versão por confirmar";
+  if(isMercedes(s.make)&&isCla(s.model)){
+    const code=claDerivative(s.model+" "+(s.trim||""));
+    if(code&&code!==claDerivative(c.model+" "+(c.trim||"")))return "motorização do CLA por confirmar";
+    // Same CLA badge can span power revisions. Do not mix them for a firm
+    // recommendation. Decimal hp from the plate provider may be rounded.
+    if(num(s.power_cv)>0&&Math.abs(num(c.power_cv)-num(s.power_cv))>1)return "potência do CLA diferente ou por confirmar";
+  }
+  return null;
+}
+function recommendationEvidence(c,config={},s={}){
+  return !evidenceGap(c,config,s);
 }
 
 function hardExclusion(s,c){
@@ -450,23 +547,20 @@ function selectEligibleComparables(subject,comparables,custom={}){
   // Estimated km describe the cohort, never select or weight their own cohort.
   const s=original.mileage_estimated?{...original,mileage_km:null}:original;
   const input={comparables,source_url:custom.source_url};
-  const rows=[],excluded=[],nearMatches=[],wideMatches=[],seenUrls=new Set(),seenFingerprints=new Set();
-  const sourceUrl=canonicalUrl(custom.source_url),subjectFp=vehicleFingerprint(s);
-  const evidenceQuality=c=>(c?.evidence?.verified===true?100:0)+(sellerType(c)==="professional"?10:0)+(c?.evidence?.source_url_verified===true?2:0);
-  // Retain the strongest observation when a portal listing was discovered twice.
-  const ordered=[...(input.comparables||[])].sort((a,b)=>evidenceQuality(b)-evidenceQuality(a));
-  for(const raw of ordered){
+  const rows=[],excluded=[],tiers=[[],[],[]],seenUrls=new Set(),seenFingerprints=new Set(),seenListings=new Set();
+  const sourceUrl=canonicalUrl(custom.source_url||s.url),subjectFp=vehicleFingerprint(s),subjectListing=listingKey(s,sourceUrl);
+  const reject=(c,reason)=>excluded.push({label:c.label||c.trim||"Comparável",url:c.url||null,reason,comp:c});
+  for(const raw of input.comparables){
     const c=normalizeVehicleIdentity(raw);
     if(c.price_conditioned===true&&num(c.cash_price)>0)c.price=num(c.cash_price);
     let reason=null;
     const url=canonicalUrl(c.url),destination=listingUrl(c.url);
-    const fp=vehicleFingerprint(c);
+    const fp=vehicleFingerprint(c),listing=listingKey(c,url);
 
     if(!(num(c.price)>0))reason="preço inválido";
     else if(!url)reason="URL inválido";
     else if(sourceUrl&&url===sourceUrl)reason="própria viatura";
-    else if(subjectFp&&fp===subjectFp)reason="própria viatura / anúncio replicado";
-    else if(seenUrls.has(url)||(fp&&seenFingerprints.has(fp)))reason="mesma viatura / anúncio duplicado";
+    else if((subjectFp&&fp===subjectFp)||(subjectListing&&listing===subjectListing))reason="própria viatura / anúncio replicado";
     else reason=commercialExclusion(c)||hardExclusion(s,c);
 
     const sim=reason?0:similarity(s,c);
@@ -477,46 +571,42 @@ function selectEligibleComparables(subject,comparables,custom={}){
       &&(!known(s.trim)||!known(c.trim)||variantSimilarity(s,c)>=.9)
       &&(!known(s.year)||!known(c.year)||Math.abs(num(s.year)-num(c.year))<=1);
     const similarityFloor=closeVariant?50:config.minSimilarity;
-    if(!reason&&sim<similarityFloor)reason="dados insuficientes ou semelhança insuficiente ("+sim+"%)";
-
-    // Escalões progressivos: modelo e combustível compatíveis, anúncio real em PT.
-    if(reason?.startsWith("dados insuficientes ou semelhança insuficiente")
-      &&c.country==="PT"&&c.price_basis==="gross"
-      &&known(s.year)&&known(c.year)&&known(s.fuel)&&known(c.fuel)
-      &&fuel(s.fuel)===fuel(c.fuel)){
+    let tier=0;
+    if(!reason&&sim<similarityFloor){
+      // Only a similarity shortfall may qualify for a wider tier.
       const yearDelta=Math.abs(num(s.year)-num(c.year));
-      const match={comp:{...c,url:destination},similarity:sim,adjustedPrice:adjustedPrice(s,c,config),fingerprint:fp};
-      if(sim>=40&&yearDelta<=3)nearMatches.push(match);
-      else if(sim>=20&&yearDelta<=5)wideMatches.push(match);
+      if(c.country==="PT"&&c.price_basis==="gross"&&known(s.year)&&known(c.year)&&known(s.fuel)&&known(c.fuel)
+        &&fuel(s.fuel)===fuel(c.fuel)){
+        if(sim>=40&&yearDelta<=3)tier=1;
+        else if(sim>=20&&yearDelta<=5)tier=2;
+      }
+      if(!tier)reason="dados insuficientes ou semelhança insuficiente ("+sim+"%)";
     }
-    if(reason){
-      excluded.push({label:c.label||c.trim||"Comparável",url:c.url||null,reason,comp:c});
-      continue;
+    if(reason){reject(c,reason);continue;}
+    tiers[tier].push({comp:{...c,url:destination},similarity:sim,url,fp,listing,tier,
+      gap:evidenceGap(c,config,s)});
+  }
+  // Choose the closest tier with corroborated evidence first. Unverified
+  // prices must not influence the outlier bounds or displace verified rows.
+  const strong=tiers.findIndex(pool=>pool.some(row=>!row.gap));
+  const chosen=strong>=0?strong:tiers.findIndex(pool=>pool.length);
+  const hasSource=row=>row.comp.evidence?.verified===true&&row.comp.evidence?.source_url_verified===true;
+  const preferSourced=strong<0&&chosen>=0&&tiers[chosen].some(hasSource);
+  const searchTier=chosen+1,broadenedMarket=searchTier>1;
+  const rank=row=>(row.gap?0:100)+(sellerType(row.comp)==="professional"?10:0)
+    +(row.comp.evidence?.source_url_verified===true?2:0)+(row.comp.evidence?.verified===true?1:0);
+  const ordered=tiers.flat().sort((a,b)=>rank(b)-rank(a)||b.similarity-a.similarity);
+  for(const row of ordered){
+    const {comp,url,fp,listing,similarity}=row;
+    if(seenUrls.has(url)||(fp&&seenFingerprints.has(fp))||(listing&&seenListings.has(listing))){
+      reject(comp,"mesma viatura / anúncio duplicado");continue;
     }
-
+    if((strong>=0&&row.gap)||(preferSourced&&!hasSource(row))){reject(comp,row.gap);continue;}
+    if(row.tier!==chosen){reject(comp,"fora do nível de comparação utilizado");continue;}
     seenUrls.add(url);
     if(fp)seenFingerprints.add(fp);
-    rows.push({comp:{...c,url:destination},similarity:sim,adjustedPrice:adjustedPrice(s,c,config)});
-  }
-
-  let broadenedMarket=false,searchTier=1;
-  if(!rows.length&&(nearMatches.length||wideMatches.length)){
-    const candidatePool=nearMatches.length?nearMatches:wideMatches;
-    searchTier=nearMatches.length?2:3;
-    const fallbackUrls=new Set(),fallbackFingerprints=new Set();
-    for(const match of [...candidatePool].sort((a,b)=>b.similarity-a.similarity)){
-      const url=canonicalUrl(match.comp.url),fp=match.fingerprint;
-      if(fallbackUrls.has(url)||(fp&&fallbackFingerprints.has(fp)))continue;
-      fallbackUrls.add(url);if(fp)fallbackFingerprints.add(fp);
-      rows.push({comp:match.comp,similarity:match.similarity,adjustedPrice:match.adjustedPrice});
-    }
-    broadenedMarket=rows.length>0;
-    if(broadenedMarket){
-      for(let i=excluded.length-1;i>=0;i--){
-        if(excluded[i].reason?.startsWith("dados insuficientes ou semelhança insuficiente")
-          &&fallbackUrls.has(canonicalUrl(excluded[i].url)))excluded.splice(i,1);
-      }
-    }
+    if(listing)seenListings.add(listing);
+    rows.push({comp,similarity,adjustedPrice:adjustedPrice(s,comp,config)});
   }
 
   const professionalRows=rows.filter(r=>sellerType(r.comp)==="professional");
@@ -555,5 +645,5 @@ function selectEligibleComparables(subject,comparables,custom={}){
 
   return {subject:original,rows:valid.map(r=>({...r,adjustedPrice:adjustedPrice(original,r.comp,config),powerDiscrepancy:powerDiscrepancy(s,r.comp)})),excluded,broadenedMarket,searchTier:valid.length?searchTier:0,marketBasis:valid.length?marketBasis:"none"};
 }
-return {normalizeVehicleIdentity,selectEligibleComparables,canonicalUrl,listingUrl,sameModel,modelFamilyKey,modelMatchLevel,similarity,canonicalFuel:fuel,canonicalDrive,explicitVariantMatch,derivativeCode};
+return {normalizeVehicleIdentity,selectEligibleComparables,recommendationEvidence,canonicalUrl,listingUrl,sameModel,modelFamilyKey,modelMatchLevel,similarity,canonicalFuel:fuel,canonicalDrive,explicitVariantMatch,derivativeCode};
 });

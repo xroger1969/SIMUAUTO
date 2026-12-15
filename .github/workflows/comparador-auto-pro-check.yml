@@ -17,6 +17,7 @@ on:
       - "mapa-comissoes/lib/model-config.js"
       - "mapa-comissoes/lib/provider-error.js"
       - "mapa-comissoes/lib/market-worker.js"
+      - "mapa-comissoes/lib/price-evidence.js"
       - "mapa-comissoes/lib/electric-specs.js"
       - "mapa-comissoes/package*.json"
       - "mapa-comissoes/vercel.json"
@@ -35,6 +36,7 @@ on:
       - "mapa-comissoes/lib/model-config.js"
       - "mapa-comissoes/lib/provider-error.js"
       - "mapa-comissoes/lib/market-worker.js"
+      - "mapa-comissoes/lib/price-evidence.js"
       - "mapa-comissoes/lib/electric-specs.js"
       - "mapa-comissoes/package*.json"
       - "mapa-comissoes/vercel.json"
@@ -65,6 +67,8 @@ jobs:
           node --check mapa-comissoes/lib/teaching.js
           node --check mapa-comissoes/lib/model-config.js
           node --check mapa-comissoes/lib/provider-error.js
+          node --check mapa-comissoes/lib/price-evidence.js
+          node --check mapa-comissoes/lib/market-worker.js
           node --check mapa-comissoes/comparador-auto-pro/app-v2.js
           node --check mapa-comissoes/comparador-auto-pro/voice-input.js
           node --check mapa-comissoes/comparador-auto-pro/valuation.js

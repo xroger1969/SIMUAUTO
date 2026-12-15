@@ -18,6 +18,7 @@ const sha256=value=>crypto.createHash("sha256").update(String(value??""),"utf8")
 function inputSignature(body={}){
   const images=Array.isArray(body.image_data_urls)?body.image_data_urls:(body.image_data_url?[body.image_data_url]:[]);
   const signaturePayload={
+    price_evidence_version:1,
     mode:body.mode==="manual"?"manual":"url",
     url:canonicalUrl(body.url||"")||clip(body.url,1200).trim()||null,
     registration:normalizeRegistration(body.registration||body.registration_data?.registration)||null,
@@ -183,9 +184,8 @@ function registrationCompatible(subject,registration){
     if(sc&&rc&&sc!==rc)return false;
     if(s.generation&&r.generation&&normalizeIdentity(s.generation)!==normalizeIdentity(r.generation))return false;
   }
-  if(a==="mini"&&b==="mini"&&normalizeIdentity(subject?.model)&&normalizeIdentity(registration?.model)){
-    // MINI versions may be split between model and trim in either source.
-    // Keep both fields while checking Cooper D / SD / SE and body identities.
+  if(a===b&&["mini","mercedes"].includes(a)&&normalizeIdentity(subject?.model)&&normalizeIdentity(registration?.model)){
+    // Body and powertrain names can move between model and trim in each source.
     return sameModel(normalizeVehicleIdentity(subject),normalizeVehicleIdentity(registration));
   }
   return modelCompatible(subject?.model,registration?.model,subject?.make||registration?.make);
@@ -261,7 +261,7 @@ function marketCacheKey(subject={},context={}){
   const identity=identityCacheFields(subject);
   if(!identity.make||!identity.model)return null;
   // A matrícula identifica o carro, mas não anula correções da versão ou dos km.
-  return "market-v7-wltp-20261024|"+sha256(JSON.stringify(identity));
+  return "market-v7-wltp-20261024|"+sha256(JSON.stringify({price_evidence_version:1,...identity}));
 }
 function marketSelection(result={},currentSubject=null){
   if(result.valuation_blocked===true)return {rows:[],excluded:[],searchTier:0};
@@ -572,23 +572,54 @@ async function getOwnedJob(token,id){
   return job;
 }
 
-async function updateJob(token,id,patch){
-  const rows=await rest(token,"cap_jobs?id=eq."+encodeURIComponent(id)+"&status=neq.cancelled",{
-    method:"PATCH",
-    body:{...patch,updated_at:nowIso()},
-    headers:{Prefer:"return=representation"}
+const ACTIVE_JOB_FILTER="&status=in.(starting,queued,in_progress)";
+class JobChanged extends Error{
+  constructor(current){super("A pesquisa já mudou de fase.");this.current=current;}
+}
+function nextUpdatedAt(job){
+  // ISO timestamps from the application have millisecond resolution.
+  const prior=Date.parse(job.updated_at||"");
+  return Number.isFinite(prior)&&prior>=Date.now()?new Date(prior+1).toISOString():nowIso();
+}
+function activeJobPath(job){
+  // Supabase evaluates all three predicates atomically. Even a late failure
+  // from an earlier response must not overwrite the next round or a final state.
+  let path="cap_jobs?id=eq."+encodeURIComponent(job.id);
+  if(job.status==="starting")path+="&status=neq.cancelled";
+  path+=ACTIVE_JOB_FILTER;
+  if(Object.hasOwn(job,"response_id"))path+=job.response_id?"&response_id=eq."+encodeURIComponent(job.response_id):"&response_id=is.null";
+  if(job.updated_at)path+="&updated_at=eq."+encodeURIComponent(job.updated_at);
+  return path;
+}
+async function updateJob(token,ref,patch){
+  const job=typeof ref==="string"?{id:ref}:ref;
+  const rows=await rest(token,activeJobPath(job),{
+    method:"PATCH",body:{...patch,updated_at:nextUpdatedAt(job)},headers:{Prefer:"return=representation"}
   });
-  if(Array.isArray(rows)&&rows.length===0){
-    // A response may finish starting after the user stopped the job. Keep its
-    // identifier for cancellation retries, but never resurrect the stopped job.
+  if(!rows?.length){
+    const current=await getOwnedJob(token,job.id);
+    if(current.status!=="cancelled")throw new JobChanged(current);
+    // A provider can finish accepting a request after the user stopped it.
     if(patch.response_id){
-      await rest(token,"cap_jobs?id=eq."+encodeURIComponent(id)+"&status=eq.cancelled",{
+      await rest(token,"cap_jobs?id=eq."+encodeURIComponent(job.id)+"&status=eq.cancelled",{
         method:"PATCH",body:{response_id:patch.response_id},headers:{Prefer:"return=minimal"}
       });
       await cancelProviderResponse(patch.response_id);
     }
     throw appError("Avaliação parada.",409,"market_job_cancelled");
   }
+  // Chain the next guarded write to the database timestamp, not the client clock.
+  Object.assign(job,rows[0]);
+  return job;
+}
+function currentJobResponse(job,res){
+  if(job.status==="cancelled")throw appError("Avaliação parada.",409,"market_job_cancelled");
+  if(job.status==="completed"&&job.result)return res.status(200).json(job.result);
+  if(job.status==="failed"){
+    const error=providerError({code:job.context?.provider_error_code,message:job.error_message||"A pesquisa terminou com erro."},"market_job_failed");
+    return res.status(error.status).json({error:error.code,message:error.message,job_id:job.id});
+  }
+  return res.status(202).json({ok:true,status:job.status||"starting",job_id:job.id,progress:jobProgress(job)});
 }
 
 async function cancelProviderResponse(responseId){
@@ -627,7 +658,11 @@ async function cancelMarketJob(token,body={}){
     headers:{Prefer:"return=representation"}
   });
   const stopped=rows?.[0];
-  if(!stopped)return {ok:true,status:job.status,job_id:job.id};
+  if(!stopped){
+    // The collector may have finished between the read and the conditional PATCH.
+    const current=await getOwnedJob(token,job.id);
+    return {ok:true,status:current.status,job_id:current.id};
+  }
   const providerCancelled=await cancelProviderResponse(stopped.response_id);
   return {ok:true,status:"cancelled",job_id:job.id,provider_cancelled:providerCancelled};
 }
@@ -730,6 +765,18 @@ function reuseInputCache(cached,signature){
   });
 }
 
+function dealSnapshot(value){
+  if(value==null)return null;
+  if(typeof value!=="object"||Array.isArray(value)||value.version!==1||!value.deal||typeof value.deal!=="object"||Array.isArray(value.deal)){
+    throw appError("Confirma os parâmetros de compra antes de continuar.",400,"invalid_deal_snapshot");
+  }
+  // Reject oversized settings instead of silently resuming with another margin.
+  if(encodeURIComponent(JSON.stringify(value)).replace(/%../g,"x").length>12288){
+    throw appError("Os parâmetros de compra excedem o limite de 12 KB.",413,"deal_snapshot_too_large");
+  }
+  return value;
+}
+
 function boundedContext(body,registrationData,registrationLookupWarning=""){
   const page=body.page&&typeof body.page==="object"?body.page:{};
   const memories=Array.isArray(body.dealer_memories)?body.dealer_memories:[];
@@ -737,6 +784,7 @@ function boundedContext(body,registrationData,registrationLookupWarning=""){
   const confirmation=confirmedIdentity(body.user_confirmed_identity);
   const images=Array.isArray(body.image_data_urls)?body.image_data_urls:(body.image_data_url?[body.image_data_url]:[]);
   return {
+    deal_snapshot:dealSnapshot(body.deal_snapshot),
     title:clip(page.title,600),
     description:clip(page.description,2200),
     json_ld:(Array.isArray(page.json_ld)?page.json_ld:[]).slice(0,4).map(item=>clip(JSON.stringify(item),2500)),
@@ -870,7 +918,7 @@ const instructions=[
   "observed_at deve refletir a data/hora desta pesquisa; nunca inventes uma data histórica.",
   "Procura primeiro a mesma marca, família de modelo, combustível e motorização/versão, com ano próximo e quilometragem semelhante. NÃO exijas anúncios exatamente da mesma versão, ano ou quilometragem.",
   "Se não encontrares 3 anúncios, NÃO devolvas lista vazia por esse motivo: um único anúncio português com URL verdadeiro e preço observado já é útil como referência provisória. Nunca inventes anúncios, URLs ou preços.",
-  "Alarga a pesquisa por fases: (1) versão e ano ±1; (2) mesma família/motorização/combustível, ano ±3 e quilómetros diferentes; (3) mesmo modelo e combustível, versões/equipamentos próximos e ano ±4. Inclui profissionais e, se escassearem, particulares identificados como tal. A ponderação e os ajustamentos são feitos pelo motor de cálculo.",
+  "Executa apenas a fase descrita em market_search_plan. Usa as grafias alternativas e os limites de ano dessa fase. Evita repetir os anúncios já vistos. Se include_private for verdadeiro e escassearem profissionais, inclui particulares identificados como tal. Dá prioridade a anúncios profissionais individuais com preço a pronto, quilometragem e ano confirmados. O servidor controla o alargamento.",
   "Não mistures híbridos com plug-in ou diesel, nem gerações tecnicamente incompatíveis. Diferenças de caixa, potência, equipamento e tração devem ser descritas com rigor; não as transformes em igualdades fictícias.",
   "Devolve todos os anúncios concretos e independentes encontrados, ainda que sejam apenas 1 ou 2; não repitas o mesmo carro noutras plataformas.",
   "Normaliza model como família comercial e trim como motorização/versão/equipamento. Exemplo BMW: model='Série 4 Gran Coupé' e trim='425d Pack M Auto'; não coloques '425d Gran Coupé' no campo model nem deixes apenas 'd Pack M Auto' no trim.",
@@ -890,7 +938,7 @@ const instructions=[
   "Na fase de mercado, PARA QUALQUER ORIGEM OU TIPO DE VIATURA, pesquisa obrigatoriamente tabelas públicas atuais de oficinas para cada dano confirmado visualmente ou pelo técnico, e preços de peças/reparações/manutenção compatíveis com marca/modelo/ano/motorização. Inclui pintura, chapa, plásticos, iluminação, pneus, interior, mecânica e manutenção documentada, conforme necessário. Dá prioridade a preços normais; identifica promoções, prazos, primeiro/segundo painel, IVA e exclusões. Abre a página da fonte: excertos podem estar desatualizados. Se tabela e FAQ divergirem, regista intervalo indicativo, sem inventar preço único. Os 80–100 EUR são hipótese provisória sem preço pesquisado, não tabela de mercado nem teto de pintura. Dá prioridade a oficinas e fornecedores em Portugal, preços públicos atuais e serviço equivalente. Cada cost requer source_url realmente consultada, source_title e fitment_note com compatibilidade/limitações. Nunca inventes médias nacionais, orçamentos, referências OEM, mão de obra ou preços de peças; uma fonte é referência individual, não média de mercado.",
   "cost contém valores UNITÁRIOS em euros: parts_* para peças e labour_* para serviço/mão de obra (incluindo tinta e consumíveis se for pintura). O custo total é a soma dos dois. Usa 0 só quando explicitamente incluído/sem custo; null se desconhecido. Se o preço total de serviço inclui peças, regista parts=0 e o preço completo em labour. Se houver só preço da peça, deixa labour null. price_basis=gross se inclui IVA; net se exclui; unknown se não for verificável. Valores incertos ficam null. Um preço «desde» só confirma o mínimo: deixa o máximo null e explica que não existe teto confirmado. Preços online são referências, não orçamentos garantidos.",
   "previous_condition_report contém observações da MESMA viatura já extraídas de fotografias anteriores. Ao receber mais fotografias, preserva danos anteriores e acrescenta danos novos, sem contar duas vezes o mesmo componente; quando existe prova melhor atualiza ação/gravidade sem apagar um dano confirmado. Na fase de mercado preserva as observações e enriquece os preços correspondentes. Na identificação não pesquises preços e deixa os custos null. Não cries reserva monetária em risk_flags para um dano já incluído em condition_report: usa reserve_eur=0 e related_component com o mesmo identificador; as reservas genéricas não substituem orçamentos.",
-  "Se market_reference existir, os comparáveis de mercado já estão fixados. Não repitas a pesquisa de anúncios; pesquisa os preços das intervenções e, para BEV e PHEV, a autonomia WLTP combinada oficial da versão analisada. O servidor preserva o mercado original e atualiza a condição/custos e esta referência técnica.",
+  "Se market_reference existir, os comparáveis de mercado já estão fixados. Pesquisa apenas os preços das intervenções. O servidor preserva o mercado original.",
   "Preenche auction_context para a VIATURA ANALISADA, não para os comparáveis. is_auction=true apenas quando a origem da oportunidade é claramente um leilão/plataforma de remarketing. Standvirtual nunca é tratado como leilão.",
   "Em auction_context.vehicle_location usa PT apenas com evidência de que a viatura de leilão já se encontra fisicamente em Portugal; usa foreign se estiver fora de Portugal; usa unknown se não conseguires confirmar. Preenche origin_country com o código ISO do país quando estiver visível. Uma bandeira/indicação explícita de França=FR, Alemanha=DE, Bélgica=BE, Espanha=ES, Itália=IT, Países Baixos=NL, etc. é evidência suficiente de localização estrangeira. Não deduzas a localização apenas porque subject.origin é imported/national.",
   "Para links AUTO1 trata a oportunidade como leilão/remarketing. Se o anúncio ou fotografia mostrar bandeira/país estrangeiro, define vehicle_location=foreign e origin_country para esse país; se mostrar Portugal, define PT. Para Standvirtual define is_auction=false e vehicle_location=PT e origin_country=PT.",
@@ -920,8 +968,8 @@ function marketSearchPlan(subject={},step=0){
   const year=Number(identity.year),knownYear=Number.isInteger(year)&&year>=1950&&year<=new Date().getFullYear()+1;
   const family=modelFamilyKey(identity.make,identity.model)||identity.model||null;
   const aliases=[identity.model,family,
-    identity.trim&&family?[family,identity.trim].join(" "):null
-  ].filter(Boolean).filter((value,index,array)=>array.indexOf(value)===index).slice(0,4);
+    identity.trim&&family&&!normalizeIdentity(family).includes(normalizeIdentity(identity.trim))?[family,identity.trim].join(" "):null
+  ].filter(Boolean).filter((value,index,array)=>array.findIndex(v=>normalizeIdentity(v)===normalizeIdentity(value))===index).slice(0,4);
   return {step:level,name:["versão próxima","família normalizada","versões próximas compatíveis"][level],
     make:identity.make||null,model:identity.model||null,family_model:family,search_aliases:aliases,
     trim:level===0?identity.trim||null:null,
@@ -929,6 +977,59 @@ function marketSearchPlan(subject={},step=0){
     min_year:knownYear?year-band:null,max_year:knownYear?year+band:null,
     include_private:level===2,reason:level?"Etapa anterior sem anúncios elegíveis; alargar a pesquisa sem alterar a identidade da viatura.":"Pesquisa inicial"};
 }
+const EXTRA_SEARCH_BUDGET_MS=90000;
+function allowExtraSearch(context){
+  // Never discard an in-flight answer. Only gate NEW supplemental attempts.
+  const start=Date.parse(context.initial_started_at||"");
+  return !Number.isFinite(start)||Date.now()-start<EXTRA_SEARCH_BUDGET_MS;
+}
+
+function researchUsage(job,data){
+  const c=job.context||{};
+  const start=Date.parse(c.initial_started_at||job.created_at||"");
+  const elapsed_ms=Number.isFinite(start)?Math.max(0,Date.now()-start):null;
+  const stages=[...(c.research_usage?.stages||[])];
+  if(data){
+    const from=Date.parse(c.pending_started_at||c.provider_started_at||c.initial_started_at||job.created_at||"");
+    const count=k=>Number.isSafeInteger(data.usage?.[k])&&data.usage[k]>=0?data.usage[k]:null;
+    stages.push({
+      stage:c.stage==="identify"?"identify":"market",step:Number(c.market_search_step)||0,
+      model:data.model||null,status:data.status||"unknown",
+      elapsed_ms:Number.isFinite(from)?Math.max(0,Date.now()-from):null,
+      input_tokens:count("input_tokens"),output_tokens:count("output_tokens"),total_tokens:count("total_tokens"),
+      web_search_calls:(data.output||[]).filter(row=>row.type==="web_search_call").length
+    });
+  }
+  const sum=k=>stages.reduce((n,row)=>n+(row[k]||0),0);
+  return {stages,elapsed_ms,usage_incomplete:stages.some(r=>r.total_tokens===null),
+    input_tokens:sum("input_tokens"),output_tokens:sum("output_tokens"),total_tokens:sum("total_tokens"),web_search_calls:sum("web_search_calls")};
+}
+
+async function verifyMarketPrices(comparables,previous=[]){
+  const priceKey=c=>[canonicalUrl(c.url),c.price_conditioned===true?"conditional":"regular",
+    c.price_conditioned===true?c.cash_price:c.price].join("|");
+  const checks=new Map();
+  for(const c of previous){
+    const {price_verified,price_check,price_observed_eur,price_checked_at}=c.evidence||{};
+    if(canonicalUrl(c.url)&&price_check&&price_check!=="unchecked")checks.set(priceKey(c),{price_verified,price_check,price_observed_eur,price_checked_at});
+  }
+  const fresh=comparables.filter(c=>!checks.has(priceKey(c)));
+  let validated=[];
+  if(fresh.length){
+    try{
+      validated=await require("../lib/price-evidence").corroboratePrices(fresh);
+    }catch(error){
+      console.warn("market_price_check_unavailable",{kind:error?.name||"unknown"});
+      validated=fresh.map(c=>({...c,evidence:{...c.evidence,price_verified:false,price_check:"unavailable"}}));
+    }
+  }
+  let index=0;
+  return comparables.map(c=>{
+    const checked=checks.get(priceKey(c));
+    return checked?{...c,evidence:{...c.evidence,...checked}}:validated[index++];
+  });
+}
+
 function recordMarketAttempt(result,context={}){
   const selected=marketSelection(result);
   const reasons={};
@@ -945,37 +1046,51 @@ async function launchMarketTransition(token,job,nextContext,{recover=false}={}){
   const transitionId=recover?(job.context.transition_id||sha256(job.id+"|"+(job.response_id||"initial")+"|"+(Number(nextContext.market_search_step)||0))):crypto.randomUUID();
   const pending={...nextContext,stage:"market_pending",transition_id:transitionId,pending_started_at:nowIso(),
     transition_retries:recover?(Number(job.context.transition_retries)||0)+1:0};
-  let path="cap_jobs?id=eq."+encodeURIComponent(job.id)+"&context->>stage="+(job.context?.stage?"eq."+encodeURIComponent(job.context.stage):"is.null");
-  path+="&status=neq.cancelled";
-  path+=job.response_id?"&response_id=eq."+encodeURIComponent(job.response_id):"&response_id=is.null";
+  let path=activeJobPath(job)+"&context->>stage="+(job.context?.stage?"eq."+encodeURIComponent(job.context.stage):"is.null");
   if(recover&&job.context.transition_id)path+="&context->>transition_id=eq."+encodeURIComponent(job.context.transition_id);
   if(recover&&job.context.pending_started_at)path+="&context->>pending_started_at=eq."+encodeURIComponent(job.context.pending_started_at);
-  const claimed=await rest(token,path,{method:"PATCH",body:{context:pending,status:"in_progress",updated_at:nowIso()},headers:{Prefer:"return=representation"}});
-  if(!claimed?.length)return {ok:true,status:"in_progress",job_id:job.id};
+  const claimed=await rest(token,path,{method:"PATCH",body:{context:pending,status:"in_progress",updated_at:nextUpdatedAt(job)},headers:{Prefer:"return=representation"}});
+  if(!claimed?.length)throw new JobChanged(await getOwnedJob(token,job.id));
+  Object.assign(job,claimed[0]);
   let startedResponse=null;
   try{
     const next=await startResponse(pending,[],{cap_job_id:job.id,cap_source_url:clip(pending.original_url,480)},false);
     startedResponse=next;
-    await updateJob(token,job.id,{response_id:next.id,status:next.status||"queued",error_message:null,context:{...pending,stage:"market",pending_started_at:null}});
-    return {ok:true,status:next.status||"queued",job_id:job.id,recovery_step:Number(pending.market_search_step)||0};
+    await updateJob(token,job,{response_id:next.id,status:pendingStatus(next),error_message:null,context:{...pending,stage:"market",provider_started_at:pending.pending_started_at,pending_started_at:null}});
+    return {ok:true,status:pendingStatus(next),job_id:job.id,progress:jobProgress(job),recovery_step:Number(pending.market_search_step)||0};
   }catch(error){
-    if(error?.code==="market_job_cancelled")throw error;
+    if(error instanceof JobChanged||error?.code==="market_job_cancelled")throw error;
     if(error?.status===402){
-      await updateJob(token,job.id,{status:"failed",error_message:error.message,
+      await updateJob(token,job,{status:"failed",error_message:error.message,
         context:{...pending,provider_error_code:error.code}});
       throw error;
     }
     // Preserve the lease and search context so a dropped connection can be resumed.
-    await updateJob(token,job.id,{status:startedResponse?.status||"in_progress",
+    await updateJob(token,job,{status:startedResponse?pendingStatus(startedResponse):"in_progress",
       ...(startedResponse?.id?{response_id:startedResponse.id}:{}),error_message:clip(error?.message||error,600),
-      context:startedResponse?.id?{...pending,stage:"market",pending_started_at:null}:pending}).catch(()=>{});
-    return {ok:true,status:"in_progress",job_id:job.id,retryable:true,warning:"A ligação à pesquisa foi interrompida. O trabalho continua disponível para retoma."};
+      context:startedResponse?.id?{...pending,stage:"market",provider_started_at:pending.pending_started_at,pending_started_at:null}:pending});
+    return {ok:true,status:"in_progress",job_id:job.id,progress:jobProgress(job),retryable:true,warning:"A ligação à pesquisa foi interrompida. O trabalho continua disponível para retoma."};
   }
 }
 
 async function startResponse(context,imageDataUrls,metadata,identify){
   // Lease bookkeeping must not change a retry payload sharing an idempotency key.
-  const {pending_started_at,transition_retries,memory_candidates,dealer_memories,...providerContext}=context;
+  const {pending_started_at,transition_retries,memory_candidates,dealer_memories,
+    deal_snapshot,collector_id,searches_completed,research_usage,market_attempts,provider_started_at,
+    recovery_market,market_reference,market_key,input_signature,electric_specs,transition_id,
+    ...providerContext}=context;
+  if(!identify&&market_reference)providerContext.market_reference={fixed:true};
+  if(!identify&&recovery_market){
+    // Full ads, prices and evidence stay in the job. The identity and exclusion
+    // summary suffice to search a different band, without echoing old prices.
+    for(const key of ["json_ld","text_sample","origin_evidence","title","description","manual_description","registration_data"]){
+      delete providerContext[key];
+    }
+    const last=market_attempts?.[market_attempts.length-1];
+    providerContext.previous_exclusions=last?.exclusion_reasons||{};
+    providerContext.seen_listing_ids=(recovery_market.comparables||[])
+      .filter(c=>c.source_domain&&c.listing_id).slice(0,32).map(c=>clip(c.source_domain,100)+"/"+clip(c.listing_id,80));
+  }
   const started=Date.parse(context.initial_started_at||"");
   const candidates=Array.isArray(memory_candidates)?memory_candidates:dealer_memories;
   context={...providerContext,dealer_memories:identify?[]:relevantAdvisoryMemories(candidates,
@@ -984,7 +1099,7 @@ async function startResponse(context,imageDataUrls,metadata,identify){
   const response=await fetch("https://api.openai.com/v1/responses",{
       method:"POST",
       signal:AbortSignal.timeout(35000),
-      headers:{"content-type":"application/json",authorization:"Bearer "+process.env.OPENAI_API_KEY,...(context.transition_id?{"Idempotency-Key":"cap-market-"+context.transition_id}:{})},
+      headers:{"content-type":"application/json",authorization:"Bearer "+process.env.OPENAI_API_KEY,...(transition_id?{"Idempotency-Key":"cap-market-"+transition_id}:{})},
       body:JSON.stringify({
         model:configuredModel(),
         reasoning:{effort:"medium"},
@@ -1000,7 +1115,8 @@ async function startResponse(context,imageDataUrls,metadata,identify){
           ]
         }]:"ANÚNCIO A ANALISAR:\n"+JSON.stringify(context)+"\n\n"+(identify?"Identifica a viatura, sem comparáveis.":"Pesquisa o mercado português e devolve comparáveis atuais."),
         ...(identify?(imageDataUrls.length?{tools:[]}:((context.original_url||context.registration_input)&&(!context.text_sample||plateOnlyIdentityText(context))?{tools:[{type:"web_search"}],tool_choice:"auto"}:{tools:[]})):{tools:[{type:"web_search"}],tool_choice:"required"}),
-        max_tool_calls:10,
+        // Preserve the initial allowance, cap supplemental rounds at 5 and 3.
+        max_tool_calls:identify?10:([10,5,3][context.market_search_plan.step]||3),
         include:["web_search_call.action.sources"],
         text:{format:{type:"json_schema",name:"comparador_market_result",strict:true,schema:marketSchema},verbosity:"low"},
         max_output_tokens:16000
@@ -1012,36 +1128,45 @@ async function startResponse(context,imageDataUrls,metadata,identify){
   return data;
 }
 
+function pendingStatus(data){return data.status==="in_progress"?"in_progress":"queued";}
 function jobProgress(job,data={}){
   const vehicle=job.context?.previous_subject||job.context?.registration_data||{};
   const started=Date.parse(job.context?.initial_started_at||job.created_at||"");
-  return {stage:job.context?.stage||"identify",
+  return {stage:job.context?.stage||"identify",status:data.status||job.status||"starting",
     vehicle:{make:vehicle.make||null,model:vehicle.model||null,year:vehicle.year||null,mileage_km:vehicle.mileage_km??null},
     elapsed_seconds:Number.isFinite(started)?Math.max(0,Math.floor((Date.now()-started)/1000)):0,
-    searches_completed:(data.output||[]).filter(item=>item.type==="web_search_call"&&item.status==="completed").length,
+    searches_completed:(job.context?.research_usage?.web_search_calls||0)+
+      (data.output?.filter(item=>item.type==="web_search_call"&&item.status==="completed").length??job.context?.searches_completed??0),
     search_step:Number(job.context?.market_search_step)||0};
 }
-function continueOwnedJob(token,jobId,startedAt){
+function continueOwnedJob(token,jobId,startedAt,collectorId=crypto.randomUUID(),replace=false){
   continueMarketJob(jobId,async()=>{
     let status=200;
-    return pollMarketJob(token,jobId,{status(code){status=code;return this;},json(data){return {status,data};}});
-  },startedAt);
+    return pollMarketJob(token,jobId,{status(code){status=code;return this;},json(data){return {status,data};}},collectorId);
+  },startedAt,replace);
 }
 
-async function pollMarketJob(token,jobId,res){
+async function pollMarketJob(token,jobId,res,collectorId=null,resume=false){
+  try{
+    return await collectOwnedResult(token,jobId,res,collectorId,resume);
+  }catch(error){
+    if(error instanceof JobChanged){
+      if(error.current.status==="cancelled")return res.status(409).json({status:"cancelled",error:"market_job_cancelled",message:"Avaliação parada."});
+      return currentJobResponse(error.current,res);
+    }
+    throw error;
+  }
+}
+async function collectOwnedResult(token,jobId,res,collectorId,resume){
     if(!uuid.test(jobId))return res.status(400).json({error:"invalid_job_id"});
     const job=await getOwnedJob(token,jobId);
-    if(job.status==="cancelled")throw appError("Avaliação parada.",409,"market_job_cancelled");
-    if(job.status==="completed"&&job.result)return res.status(200).json(job.result);
-    if(job.status==="failed"){
-      const error=providerError({code:job.context?.provider_error_code,message:job.error_message||"A pesquisa terminou com erro."},"market_job_failed");
-      return res.status(error.status).json({error:error.code,message:error.message,job_id:job.id});
-    }
+    if(["cancelled","failed","completed"].includes(job.status))return currentJobResponse(job,res);
+    if(resume&&(!job.response_id||job.context?.stage==="market_pending"))continueOwnedJob(token,job.id,Date.now());
     if(job.context?.stage==="market_pending"){
-      if(!transitionExpired(job.context,job.updated_at))return res.status(202).json({ok:true,status:"in_progress",job_id:job.id});
+      if(!transitionExpired(job.context,job.updated_at))return currentJobResponse(job,res);
       if(Number(job.context.transition_retries)>=2){
         const message="Não foi possível retomar o arranque da pesquisa. Inicia uma nova pesquisa; os dados anteriores foram preservados.";
-        await updateJob(token,job.id,{status:"failed",error_message:message});
+        await updateJob(token,job,{status:"failed",error_message:message});
         return res.status(502).json({error:"market_start_interrupted",message,job_id:job.id});
       }
       return res.status(202).json(await launchMarketTransition(token,job,job.context,{recover:true}));
@@ -1051,16 +1176,36 @@ async function pollMarketJob(token,jobId,res){
       // Initial photo bytes deliberately are not persisted in the job context.
       if(job.context?.image_count){
         const message="O arranque da leitura das fotografias foi interrompido. Repete a pesquisa com as mesmas fotografias.";
-        await updateJob(token,job.id,{status:"failed",error_message:message});
+        await updateJob(token,job,{status:"failed",error_message:message});
         return res.status(502).json({error:"market_start_interrupted",message,job_id:job.id});
       }
       const subject=normalizeVehicleIdentity(job.context?.previous_subject||job.context?.registration_data||{});
       if(marketReady(subject))return res.status(202).json(await launchMarketTransition(token,job,{...job.context,previous_subject:subject}));
       const message="O arranque da identificação foi interrompido. Repete a pesquisa; o histórico foi preservado.";
-      await updateJob(token,job.id,{status:"failed",error_message:message});
+      await updateJob(token,job,{status:"failed",error_message:message});
       return res.status(502).json({error:"market_start_interrupted",message,job_id:job.id});
     }
 
+    if(process.env.VERCEL&&job.updated_at){
+      // A server-side collector owns polling while the phone may be sleeping.
+      // Poll clients only read durable progress. An expired collector may be
+      // replaced via CAS from another instance without a second paid launch.
+      const owner=job.context?.collector_id;
+      const age=Date.now()-Date.parse(job.updated_at);
+      if(owner&&owner!==collectorId&&age<30000){
+        if(collectorId)return res.status(202).json({ok:true,status:job.status,job_id:job.id,background_active:true,progress:jobProgress(job)});
+        return currentJobResponse(job,res);
+      }
+      if(!owner&&!collectorId&&age<6000)return currentJobResponse(job,res);
+      if(!collectorId||collectorId!==owner){
+        const nextId=collectorId||crypto.randomUUID();
+        await updateJob(token,job,{context:{...job.context,collector_id:nextId}});
+        if(!collectorId){
+          continueOwnedJob(token,jobId,Date.now(),nextId,true);
+          return currentJobResponse(job,res);
+        }
+      }
+    }
     const response=await fetch("https://api.openai.com/v1/responses/"+encodeURIComponent(job.response_id),{
       signal:AbortSignal.timeout(20000),
       headers:{authorization:"Bearer "+process.env.OPENAI_API_KEY}
@@ -1069,20 +1214,24 @@ async function pollMarketJob(token,jobId,res){
     if(!response.ok){
       if([404,410].includes(response.status)){
         const message="Esta pesquisa antiga já não está disponível no fornecedor. Inicia uma nova pesquisa; o histórico guardado mantém-se disponível.";
-        await updateJob(token,job.id,{status:"failed",error_message:message});
+        await updateJob(token,job,{status:"failed",error_message:message});
         return res.status(502).json({error:"market_job_failed",message,job_id:job.id});
       }
       const error=providerError(data?.error||{message:"Não foi possível consultar o estado da pesquisa."},"openai_market_status_error");
-      if(error.status===402)await updateJob(token,job.id,{status:"failed",error_message:error.message,context:{...job.context,provider_error_code:error.code}});
+      if(error.status===402)await updateJob(token,job,{status:"failed",error_message:error.message,context:{...job.context,provider_error_code:error.code}});
       throw error;
     }
     if(data.status==="queued"||data.status==="in_progress"){
-      await updateJob(token,job.id,{status:data.status});
+      const searches=(data.output||[]).filter(row=>row.type==="web_search_call"&&row.status==="completed").length;
+      const progressPatch=searches>(job.context.searches_completed||0)?{context:{...job.context,searches_completed:searches}}:{};
+      await updateJob(token,job,{status:data.status,...progressPatch});
       return res.status(202).json({ok:true,status:data.status,job_id:job.id,progress:jobProgress(job,data)});
     }
+    // Append usage once on final provider responses. Polls only read the counters.
+    job.context={...job.context,research_usage:researchUsage(job,data),searches_completed:0};
     if(data.status!=="completed"){
       const error=providerError(data?.error||{message:"A pesquisa de mercado terminou sem resultado válido."},"openai_market_failed");
-      await updateJob(token,job.id,{status:"failed",error_message:error.message,context:{...job.context,provider_error_code:error.code}});
+      await updateJob(token,job,{status:"failed",error_message:error.message,context:{...job.context,provider_error_code:error.code}});
       throw error;
     }
 
@@ -1122,7 +1271,7 @@ async function pollMarketJob(token,jobId,res){
       }
     }catch(error){
       const message=String(error?.message||"A IA não devolveu uma ficha válida. Repete a avaliação.");
-      await updateJob(token,job.id,{status:"failed",error_message:message,context:{...job.context,provider_error_code:"invalid_market_result"}});
+      await updateJob(token,job,{status:"failed",error_message:message,context:{...job.context,provider_error_code:"invalid_market_result"}});
       throw appError(message,502,"invalid_market_result");
     }
     const reference=job.context?.market_reference;
@@ -1133,6 +1282,9 @@ async function pollMarketJob(token,jobId,res){
     }
     if(job.context?.stage==="market"){
       const previous=job.context.recovery_market;
+      if(process.env.VERCEL&&!reference&&!result.valuation_blocked&&result.comparables.length){
+        result.comparables=await verifyMarketPrices(result.comparables,previous?.comparables);
+      }
       if(previous){
         result.comparables=[...new Map([...(previous.comparables||[]),...result.comparables].map(comp=>[canonicalUrl(comp.url)||comp.url,comp])).values()];
         result.search_sources=[...new Map([...(previous.search_sources||[]),...(result.search_sources||[])].map(source=>[source.url,source])).values()].slice(0,100);
@@ -1140,7 +1292,7 @@ async function pollMarketJob(token,jobId,res){
       estimateMileage(result);
       result.market_attempts=[...(job.context.market_attempts||[]),recordMarketAttempt(result,job.context)];
       const step=Number(job.context.market_search_step)||0;
-      if(!result.valuation_blocked&&!reference&&!hasUsefulMarket(result)&&marketReady(result.subject)&&step<MAX_MARKET_RECOVERY_STEPS){
+      if(!result.valuation_blocked&&!reference&&!hasUsefulMarket(result)&&marketReady(result.subject)&&step<MAX_MARKET_RECOVERY_STEPS&&allowExtraSearch(job.context)){
         const nextContext={...job.context,previous_subject:{...result.subject,mileage_km:result.subject.mileage_estimated?null:result.subject.mileage_km,mileage_estimated:false},
           previous_condition_report:result.condition_report,previous_auction_context:result.auction_context,
           market_search_step:step+1,market_attempts:result.market_attempts,
@@ -1160,7 +1312,8 @@ async function pollMarketJob(token,jobId,res){
           if(!needsConditionResearch(result.condition_report)){
             const reused=reuseMarketCache(cached,result.subject,result.registration_data,key,result);
             reused.job_id=job.id;
-            await updateJob(token,job.id,{
+            reused.usage=null;reused.research_usage=researchUsage(job);
+            await updateJob(token,job,{
               status:"completed",
               result:reused,
               error_message:null,
@@ -1190,13 +1343,25 @@ async function pollMarketJob(token,jobId,res){
       };
     }
     result.job_id=job.id;
+    result.research_usage=researchUsage(job);
     result.input_signature=job.context?.input_signature||null;
-    await updateJob(token,job.id,{status:"completed",result,error_message:null});
+    await updateJob(token,job,{status:"completed",result,error_message:null,context:job.context});
     return res.status(200).json(result);
   }
 
 
 module.exports=endpoint(async function handler(req,res){
+  try{
+    return await handleRequest(req,res);
+  }catch(error){
+    if(error instanceof JobChanged){
+      if(error.current.status==="cancelled")return res.status(409).json({status:"cancelled",error:"market_job_cancelled",message:"Avaliação parada."});
+      return currentJobResponse(error.current,res);
+    }
+    throw error;
+  }
+});
+async function handleRequest(req,res){
   const requestStartedAt=Date.now();
   if(!["GET","POST"].includes(req.method))return res.status(405).json({error:"method_not_allowed"});
   const {token}=await authenticate(req);
@@ -1206,8 +1371,7 @@ module.exports=endpoint(async function handler(req,res){
   if(req.method==="GET"){
     const jobId=String(req.query?.job_id||"").trim();
     // A user-selected resume also restarts bounded collection after suspension.
-    if(req.query?.resume==="1"&&uuid.test(jobId))continueOwnedJob(token,jobId,requestStartedAt);
-    return pollMarketJob(token,jobId,res);
+    return pollMarketJob(token,jobId,res,null,req.query?.resume==="1");
   }
 
   const analysisId=String(req.body?.analysis_id||"").trim();
@@ -1262,7 +1426,8 @@ module.exports=endpoint(async function handler(req,res){
         }
       }
       reused.job_id=job.id;
-      await updateJob(token,job.id,{
+      reused.usage=null;reused.research_usage=researchUsage(job);
+      await updateJob(token,job,{
         status:"completed",result:reused,error_message:null,
         context:{...context,stage:"completed",input_cache_source_job_id:cached.id}
       });
@@ -1294,7 +1459,7 @@ module.exports=endpoint(async function handler(req,res){
     // This guarded write also observes cancellation while the provider lookup
     // was in flight, before starting a new AI response.
     context={...context,pending_started_at:nowIso()};
-    await updateJob(token,job.id,{context});
+    await updateJob(token,job,{context});
     if(forcedBase){
       await fillCachedOrigin(token,forcedBase);
       const research=await preservedRefreshResearch(token,forcedBase);
@@ -1302,12 +1467,12 @@ module.exports=endpoint(async function handler(req,res){
       const marketContext={...context,stage:"market",previous_subject:subject,registration_data:null,
         electric_specs:research.ev_specs,market_key:marketCacheKey(subject,context)};
       // Observe a stop requested while the optional technical cache was read.
-      await updateJob(token,job.id,{context:marketContext});
+      await updateJob(token,job,{context:marketContext});
       const data=await startResponse(marketContext,[],metadata,false);
       startedResponse=data;startedContext=marketContext;
-      await updateJob(token,job.id,{response_id:data.id,status:data.status||"queued",context:marketContext});
+      await updateJob(token,job,{response_id:data.id,status:pendingStatus(data),context:marketContext});
       continueOwnedJob(token,job.id,requestStartedAt);
-      return res.status(202).json({ok:true,status:data.status||"queued",job_id:job.id,registration_data:null,
+      return res.status(202).json({ok:true,status:pendingStatus(data),job_id:job.id,progress:jobProgress(job),registration_data:null,
         direct_market:true,forced_refresh:true,...(confirmation?{user_confirmed_identity:confirmation}:{})});
     }
     const confirmedBase=confirmation?applyMileageInput({subject:mergeRegistration(applyConfirmedIdentity(context.previous_subject||{},confirmation),registrationData)},context).subject:null;
@@ -1315,9 +1480,9 @@ module.exports=endpoint(async function handler(req,res){
       const marketContext={...context,stage:"market",previous_subject:confirmedBase,registration_data:registrationData,market_key:marketCacheKey(confirmedBase,context)};
       const data=await startResponse(marketContext,[],metadata,false);
       startedResponse=data;startedContext=marketContext;
-      await updateJob(token,job.id,{response_id:data.id,status:data.status||"queued",context:marketContext});
+      await updateJob(token,job,{response_id:data.id,status:pendingStatus(data),context:marketContext});
       continueOwnedJob(token,job.id,requestStartedAt);
-      return res.status(202).json({ok:true,status:data.status||"queued",job_id:job.id,registration_data:registrationData,direct_market:true,user_confirmed_identity:confirmation});
+      return res.status(202).json({ok:true,status:pendingStatus(data),job_id:job.id,progress:jobProgress(job),registration_data:registrationData,direct_market:true,user_confirmed_identity:confirmation});
     }
     const registrationSubject=registrationData?applyMileageInput({subject:mergeRegistration({registration:suppliedPlate,mileage_km:null,mileage_estimated:false},registrationData)},context).subject:null;
     const registrationOnly=!!registrationSubject&&marketReady(registrationSubject)&&!confirmation&&!context.previous_subject&&!context.refinement_history.length
@@ -1331,7 +1496,8 @@ module.exports=endpoint(async function handler(req,res){
         if(cached){
           const reused=reuseMarketCache(cached,subject,registrationData,key);
           reused.job_id=job.id;
-          await updateJob(token,job.id,{
+          reused.usage=null;reused.research_usage=researchUsage(job);
+          await updateJob(token,job,{
             status:"completed",result:reused,error_message:null,
             context:{...marketContext,stage:"completed",cache_source_job_id:cached.id}
           });
@@ -1340,29 +1506,29 @@ module.exports=endpoint(async function handler(req,res){
       }
       const data=await startResponse(marketContext,[],metadata,false);
       startedResponse=data;startedContext=marketContext;
-      await updateJob(token,job.id,{response_id:data.id,status:data.status||"queued",context:marketContext});
+      await updateJob(token,job,{response_id:data.id,status:pendingStatus(data),context:marketContext});
       continueOwnedJob(token,job.id,requestStartedAt);
-      return res.status(202).json({ok:true,status:data.status||"queued",job_id:job.id,registration_data:registrationData,direct_market:true});
+      return res.status(202).json({ok:true,status:pendingStatus(data),job_id:job.id,progress:jobProgress(job),registration_data:registrationData,direct_market:true});
     }
     const data=await startResponse(context,imageDataUrls,metadata,true);
     startedResponse=data;startedContext=context;
-    await updateJob(token,job.id,{response_id:data.id,status:data.status||"queued",context:{...context,registration_data:registrationData}});
+    await updateJob(token,job,{response_id:data.id,status:pendingStatus(data),context:{...context,registration_data:registrationData}});
     continueOwnedJob(token,job.id,requestStartedAt);
-    return res.status(202).json({ok:true,status:data.status||"queued",job_id:job.id,registration_data:registrationData});
+    return res.status(202).json({ok:true,status:pendingStatus(data),job_id:job.id,progress:jobProgress(job),registration_data:registrationData});
   }catch(error){
-    if(error?.code==="market_job_cancelled")throw error;
+    if(error instanceof JobChanged||error?.code==="market_job_cancelled")throw error;
     // A transient database write must not discard a provider response that
     // already exists or force the user to pay for another identification.
     if(startedResponse?.id){
-      await updateJob(token,job.id,{response_id:startedResponse.id,status:startedResponse.status||"queued",context:startedContext,
+      await updateJob(token,job,{response_id:startedResponse.id,status:pendingStatus(startedResponse),context:startedContext,
         error_message:clip(error?.message||error,600)});
       continueOwnedJob(token,job.id,requestStartedAt);
-      return res.status(202).json({ok:true,status:startedResponse.status||"queued",job_id:job.id,registration_data:registrationData,retryable:true});
+      return res.status(202).json({ok:true,status:pendingStatus(startedResponse),job_id:job.id,registration_data:registrationData,retryable:true});
     }
-    await updateJob(token,job.id,{status:"failed",error_message:String(error?.message||error),context:{...context,provider_error_code:error?.code||null}}).catch(()=>{});
+    await updateJob(token,job,{status:"failed",error_message:String(error?.message||error),context:{...context,provider_error_code:error?.code||null}}).catch(()=>{});
     throw error;
   }
-});
+}
 
-module.exports._test={fixedRefreshSubject,preservedRefreshResearch,confirmedIdentity,applyConfirmedIdentity,jobProgress,pollMarketJob,cancelMarketJob,cancelProviderResponse,updateJob,marketSelection,hasUsefulMarket,identityCacheFields,marketSearchPlan,recordMarketAttempt,transitionExpired,launchMarketTransition,findFreshMarketCache,boundedResponseMetadata,lookupRegistrationCached,registrationCompatible,mergeRegistration,missingIdentity,marketReady,marketCacheKey,cacheAllowed,reuseMarketCache,findFreshInputCache,reuseInputCache,inputSignature,finalizeMarketResponse,startResponse,estimateMileage,mileageInput,applyMileageInput,boundedContext,searchSources,plateOnlyIdentityText};
+module.exports._test={allowExtraSearch,researchUsage,verifyMarketPrices,fixedRefreshSubject,preservedRefreshResearch,confirmedIdentity,applyConfirmedIdentity,jobProgress,pollMarketJob,cancelMarketJob,cancelProviderResponse,updateJob,marketSelection,hasUsefulMarket,identityCacheFields,marketSearchPlan,recordMarketAttempt,transitionExpired,launchMarketTransition,findFreshMarketCache,boundedResponseMetadata,lookupRegistrationCached,registrationCompatible,mergeRegistration,missingIdentity,marketReady,marketCacheKey,cacheAllowed,reuseMarketCache,findFreshInputCache,reuseInputCache,inputSignature,finalizeMarketResponse,startResponse,estimateMileage,mileageInput,applyMileageInput,boundedContext,searchSources,plateOnlyIdentityText};
 

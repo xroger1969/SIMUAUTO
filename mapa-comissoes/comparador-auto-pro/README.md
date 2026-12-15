@@ -12,6 +12,16 @@ Esta é a implementação canónica do Comparador Auto Pro. O código antigo da 
 6. `valuation.js` decide deterministicamente se existe evidência suficiente para emitir um teto de compra.
 7. Cada conclusão é guardada com snapshot, revisão, comparáveis usados/excluídos, fontes, modelo, parâmetros e versão do motor.
 
+## Decisão e retoma · 15/12/2026
+
+O motor `2026-12-15-decision-v1` separa a confirmação da ligação da confirmação do preço. Uma referência profissional só tem peso numa recomendação se for tecnicamente compatível, recente (até sete dias), distinta e com preço confirmado. Quando só há informação parcial, o teto é provisório. Uma discrepância de preço exclui o anúncio. A deteção de duplicados usa também o portal e o identificador do anúncio.
+
+A verificação automática compara o preço em euros com metadados estruturados da página pública do anúncio. Abrange até seis páginas por ronda, em grupos de três, com três segundos de orçamento total. Uma coincidência não prova condições comerciais omitidas pelo portal. Em «Rever preços a pronto» é possível confirmar ou anular manualmente um preço ainda por verificar, com recálculo local. Cada alteração fica numa revisão separada. Num diagnóstico crítico por concluir, a indicação de compra permanece bloqueada.
+
+Cada pedido guarda os parâmetros comerciais no contexto da pesquisa. Não se incluem fotografias nessa cópia. O estado no servidor permite a retoma mesmo que o separador seja suspenso. Os pedidos antigos sem estes dados usam os valores iniciais e avisam o utilizador. A consulta do histórico conserva os resultados originais. A migração `database/20261215_cap_job_status.sql` sincroniza paragens e falhas novas, preservando revisões e avaliações anteriores.
+
+A interface apresenta a fase e o tempo junto às ações. Após 90 segundos de recolha no ecrã, a pesquisa pode ser retomada. O servidor deixa de lançar alargamentos quando o pedido atinge os 90 segundos. Uma resposta em curso pode demorar mais. A secção «Ver evidência completa» mostra os tempos, os tokens e as consultas web disponíveis por etapa. Estes contadores não incluem serviços externos de matrícula, transcrição ou pesquisa técnica independente e não representam uma fatura.
+
 ## Regra de confiança
 
 A avaliação é feita por **comparação ponderada** e não exige três carros iguais.

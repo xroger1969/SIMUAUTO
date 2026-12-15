@@ -12,7 +12,7 @@ const finding=(component='left_front_door',extra={})=>({component,label:componen
 const report=(findings,extra={})=>({assessed:true,summary:'Relatório da viatura analisada',findings,...extra});
 const car={make:'Smart',model:'fortwo',trim:'electric drive 60 kW',fuel:'electric',year:2017,mileage_km:45424,transmission:'automatic',origin:'imported',price:7800};
 const comparable=(n)=>({...car,url:'https://stand'+n+'.example/car/'+n,seller_type:'professional',seller_name:'Stand '+n,country:'PT',availability:'available',price_basis:'gross',price:11000+n*100,
-  evidence:{verified:true,source_url_verified:true,observed_at:new Date().toISOString()}});
+  evidence:{verified:true,source_url_verified:true,price_verified:true,price_check:"match",observed_at:new Date().toISOString()}});
 const input=(extra={})=>({subject:car,comparables:[comparable(1),comparable(2),comparable(3)],source_context:{is_auction:true,vehicle_location:'PT',origin_country:'DE'},current_purchase_price:7800,costs:{reconditioning:450},...extra});
 const webCost=(extra={})=>({...emptyCost(),parts_min_eur:100,parts_max_eur:120,labour_min_eur:50,labour_max_eur:60,price_basis:'net',source_url:'https://oficina.example/tabela',source_title:'Tabela de preços oficina',source_verified:true,fitment_note:'Referência para a versão indicada; sujeita a inspeção',...extra});
 
