@@ -1214,8 +1214,8 @@ function renderPriceReview(result){
   const panel=q("priceReview"),rows=q("priceReviewRows");
   if(!panel||!rows)return;
   rows.replaceChildren();panel.hidden=true;
-  const context=currentMarketData,analysis=currentAnalysisId;
-  if(currentHistoryRevision||!context?.market?.comparables?.length)return;
+  const context=currentMarketData,analysis=currentAnalysisId,owner=session?.user?.id;
+  if(!owner||currentHistoryRevision||!context?.market?.comparables?.length)return;
   const candidates=new Set([...(result.comparables||[]).map(r=>r.url),
     ...(result.excluded||[]).filter(r=>r.comp?.evidence?.price_verified!==true&&r.reason==="preço a pronto por confirmar na fonte").map(r=>r.comp?.url)]);
   const seen=new Set();
@@ -1232,10 +1232,14 @@ function renderPriceReview(result){
     const action=document.createElement("button");action.type="button";
     action.textContent=row.checked?"Anular a minha confirmação":"Confirmar preço a pronto";
     action.addEventListener("click",async()=>{
-      if(activeOperation||currentHistoryRevision||analysis!==currentAnalysisId||context!==currentMarketData||result!==currentResult)return;
+      if(activeOperation||currentHistoryRevision||owner!==session?.user?.id||analysis!==currentAnalysisId||context!==currentMarketData||result!==currentResult)return;
       if(!row.checked&&!window.confirm("Confirmaste no anúncio que o "+name+" está disponível por "+fmt(row.price)+" a pronto, com as despesas obrigatórias incluídas?"))return;
-      const operation=beginOperation("condition-costs",analysis);
+      const operation=beginOperation("price-check",analysis);
       try{
+        // Refresh active rules for this owner; narrative research memories omit supervised feedback.
+        const learningRules=await loadMemories();
+        assertOperation(operation);
+        if(owner!==session?.user?.id||analysis!==currentAnalysisId||context!==currentMarketData||result!==currentResult)return;
         const ev=comp.evidence;
         const evidence=row.checked?{...ev,price_check:ev.check_before_manual||"unchecked",price_verified:false}
           :{...ev,price_check:"manual",price_verified:true,check_before_manual:ev.price_check||"unchecked",confirmed_by_user_at:new Date().toISOString()};
@@ -1248,7 +1252,7 @@ function renderPriceReview(result){
           target_margin:result.purchase.marginMode==="manual"?result.purchase.targetMargin:null,
           minimum_margin:DEAL.minimum_margin,risk_reserve:result.purchase.riskReserve,
           condition_report:result.condition_report,reconditioning_settings:result.parameters.reconditioning_settings,
-          risk_flags:market.risk_flags||[],learning_rules:context.allRules||[]
+          risk_flags:market.risk_flags||[],learning_rules:learningRules
         });
         next.market.comment=result.market.comment;next.market.dealer_memories=result.market.dealer_memories;
         context.market=market;
@@ -1944,7 +1948,7 @@ function beginOperation(kind,analysisId=null){
   if(activeOperation)throw new Error("Já existe uma análise em curso.");
   cancelElectricSpecsResearch();
   if(preparingImages){cancelImagePreparation();imageGeneration++;}
-  const isAssessment=["analysis","resume","reevaluate","refine","market-refresh","auction-location","condition-costs","recalculate"].includes(kind);
+  const isAssessment=["analysis","resume","reevaluate","refine","market-refresh","auction-location","condition-costs","price-check","recalculate"].includes(kind);
   const cancelable=["analysis","resume","reevaluate","refine","market-refresh"].includes(kind);
   const op={id:++operationSequence,kind,analysisId,owner:session?.user?.id,token:session?.access_token,requestKey:crypto.randomUUID(),jobId:null,isAssessment,resultReady:false,cancelable,cancelled:false,controller:new AbortController()};
   if(q("stopAssessmentStatus"))q("stopAssessmentStatus").hidden=true;
@@ -1970,7 +1974,7 @@ function finishOperation(op){
     if(op.isAssessment)setAnalysisButtonState(op.failed?"error":op.resultReady?(op.resultState||"partial"):"idle");
     if(currentHistoryRevision)for(const [element] of historyControlStates)element.disabled=true;
     syncElectricSpecsControls();
-    if(op.isAssessment&&op.resultReady&&!op.failed&&!op.cancelled)void researchElectricSpecs();
+    if(op.isAssessment&&op.kind!=="price-check"&&op.resultReady&&!op.failed&&!op.cancelled)void researchElectricSpecs();
   }
 }
 function mergeDeal(settings){
